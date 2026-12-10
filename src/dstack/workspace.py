@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 ISSUE_BRANCH_PREFIX = "issue-"
+UNPUSHED_PREFIX = "unpushed/"
 
 
 class WorkspaceError(Exception):
@@ -53,23 +54,14 @@ class Workspace:
     def create_worktree(self, repo: str, branch: str, base: str) -> Path:
         """A fresh worktree on `branch`, started from the remote `base`.
 
-        If the branch is already on the remote (a retried issue), the
-        worktree continues from it so the earlier work and its pull request
-        are kept.
+        A retried issue starts over too: an earlier attempt's branch on the
+        remote is ignored here and replaced when this run pushes.
         """
         clone = self.ensure_clone(repo)
         path = self.home / "worktrees" / f"{repo.replace('/', '--')}--{branch}"
         self._discard(clone, path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if _git(clone, "branch", "--remotes", "--list", f"origin/{branch}"):
-            start = f"origin/{branch}"
-        elif _git(clone, "branch", "--list", branch):
-            # Commits a failed run could not push; see remove_worktree.
-            _git(clone, "worktree", "add", str(path), branch)
-            return path
-        else:
-            start = f"origin/{base}"
-        _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), start)
+        _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{base}")
         return path
 
     def commits_ahead(self, worktree: Path, base: str) -> int:
@@ -78,20 +70,21 @@ class Workspace:
     def push(self, worktree: Path, branch: str) -> None:
         if not branch.startswith(ISSUE_BRANCH_PREFIX):
             raise WorkspaceError(f"refusing to push {branch}: dstack only pushes issue branches")
-        _git(worktree, "push", "origin", f"HEAD:refs/heads/{branch}")
+        # Forced, because a retry replaces the earlier attempt's branch.
+        _git(worktree, "push", "--force", "origin", f"HEAD:refs/heads/{branch}")
 
     def remove_worktree(
         self, repo: str, worktree: Path, branch: str, keep_branch: bool = False
     ) -> None:
         """Delete the worktree and its local branch.
 
-        `keep_branch` leaves the branch in the clone, for commits that could
-        not be pushed; the next worktree for that branch continues from it.
+        `keep_branch` saves the branch in the clone as `unpushed/<branch>`,
+        for commits that could not be pushed, so a retry cannot overwrite them.
         """
         clone = self.clone_path(repo)
         self._discard(clone, worktree)
-        if not keep_branch:
-            subprocess.run(["git", "branch", "-D", branch], cwd=clone, capture_output=True)
+        action = ["-M", branch, f"{UNPUSHED_PREFIX}{branch}"] if keep_branch else ["-D", branch]
+        subprocess.run(["git", "branch", *action], cwd=clone, capture_output=True)
 
     def clear_worktrees(self) -> None:
         """Delete every worktree; used at start-up, when none can be in use."""
