@@ -100,3 +100,5 @@ Environment variables: `DSTACK_HOME` moves the state directory (default `~/.dsta
 uv run pytest
 uv run pyright
 ```
+
+GitHub Actions runs both on every pull request. The repo follows git flow; see `CLAUDE.md` for the branch, pull request and release rules.

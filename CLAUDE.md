@@ -13,11 +13,13 @@ This repo follows git flow, and every change lands through a pull request.
 ## Pull requests
 
 - Before opening one, run `uv run pytest` and `uv run pyright`; both must pass.
+- GitHub Actions (`.github/workflows/ci.yml`) runs the same two checks on every pull request into `develop` or `master`. Merge only when it is green.
 - Merge with a merge commit (`gh pr merge --merge --delete-branch`), not squash or rebase, so the branch history stays visible.
 - Claude may merge its own pull requests, including into `master`. If that causes problems, the fallback is that the user reviews and merges every pull request into `master`.
 
 ## Releases
 
 - Every merge into `master` is a release. Right after the merge, tag the merge commit on `master` with an annotated tag `vMAJOR.MINOR.PATCH`, bump `version` in `pyproject.toml` on the release branch beforehand to match, and push the tag.
+- Write release notes for every release: publish a GitHub Release on the tag (`gh release create vX.Y.Z --notes-file …`). Say what changed for someone using dstack, grouped as Added, Changed and Fixed, with the pull request numbers; leave out internal refactors.
 - After a release or hotfix, merge `master` back into `develop` through a pull request so the two do not drift.
 - The tags are the revert points: to undo a bad release, go back to the previous tag. `v0.1.0` is the first build.
