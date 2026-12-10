@@ -1,0 +1,206 @@
+"""The poll loop: per-repo queue, watcher lock and crash recovery."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Protocol
+
+from dstack.config import Config
+from dstack.github import DONE, FAILED, IN_PROGRESS, READY, Issue
+from dstack.pipeline import Outcome
+
+_BLOCKED_BY = re.compile(r"blocked by[\s:*_]*(?:issues?\s+)?((?:#\d+(?:\s*(?:,|and)\s*)*)+)", re.IGNORECASE)
+
+
+def blockers(body: str) -> list[int]:
+    """Issue numbers named in the body's `Blocked by #N` lines."""
+    found: list[int] = []
+    for match in _BLOCKED_BY.finditer(body):
+        found.extend(int(number) for number in re.findall(r"#(\d+)", match.group(1)))
+    return found
+
+
+def eligible_issues(
+    issues: Iterable[Issue],
+    allowlist: Iterable[str],
+    is_resolved: Callable[[int], bool],
+    limit: int = 1,
+) -> list[Issue]:
+    """The issues to start now, oldest first, up to `limit`.
+
+    `is_resolved(n)` says whether issue #n no longer blocks others: it is
+    closed or already `agent-done`.
+    """
+    allowed = {name.lower() for name in allowlist}
+    picked: list[Issue] = []
+    for issue in sorted(issues, key=lambda issue: (issue.created_at, issue.number)):
+        if len(picked) >= limit:
+            break
+        if issue.state != "open" or READY not in issue.labels:
+            continue
+        if issue.author.lower() not in allowed:
+            continue
+        if not all(is_resolved(number) for number in blockers(issue.body)):
+            continue
+        picked.append(issue)
+    return picked
+
+
+class AlreadyRunning(Exception):
+    """Another watcher holds the lock."""
+
+
+@contextmanager
+def watcher_lock(path: Path) -> Iterator[None]:
+    """Hold the watcher lock. The OS releases it even if the process dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise AlreadyRunning(f"another dstack watcher is running (lock: {path})") from error
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{os.getpid()}\n")
+        handle.flush()
+        yield
+    finally:
+        handle.close()
+
+
+class QueueGitHub(Protocol):
+    def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
+    def get_issue(self, repo: str, number: int) -> Issue | None: ...
+    def set_state(self, repo: str, number: int, label: str) -> None: ...
+    def comment(self, repo: str, number: int, body: str) -> None: ...
+
+
+class Stoppable(Protocol):
+    def stop_all(self) -> None: ...
+
+
+class Clearable(Protocol):
+    def clear_worktrees(self) -> None: ...
+
+
+class Reporter(Protocol):
+    def line(self, text: str) -> None: ...
+    def outcome(self, outcome: Outcome) -> None: ...
+
+
+def is_resolved(issue: Issue | None) -> bool:
+    """Whether an issue no longer blocks the ones that name it."""
+    return issue is not None and (issue.state != "open" or DONE in issue.labels)
+
+
+class Watcher:
+    def __init__(
+        self,
+        config: Config,
+        github: QueueGitHub,
+        workspace: Clearable,
+        agent: Stoppable,
+        run_issue: Callable[[str, Issue], Outcome],
+        notifier: Reporter,
+        *,
+        tasks_per_repo: int = 1,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.config = config
+        self.github = github
+        self.workspace = workspace
+        self.agent = agent
+        self.run_issue = run_issue
+        self.notifier = notifier
+        self.tasks_per_repo = tasks_per_repo
+        self.sleep = sleep
+        self._tasks: dict[str, list[threading.Thread]] = {}
+        self._recovered: set[str] = set()
+        self._cleared = False
+
+    def run(self, once: bool = False) -> None:
+        """Poll until interrupted; with `once`, do one pass and finish its tasks."""
+        try:
+            while True:
+                self.poll()
+                if once:
+                    self.wait()
+                    return
+                self.sleep(self.config.poll_interval_seconds)
+        except KeyboardInterrupt:
+            self.notifier.line("stopping: ending running agent sessions")
+            self.agent.stop_all()
+            self.wait(timeout=60)
+
+    def poll(self) -> None:
+        """One pass over every repo. A repo that cannot be reached is retried next pass."""
+        if not self._cleared:
+            self.workspace.clear_worktrees()
+            self._cleared = True
+        for repo in self.config.repos:
+            try:
+                self._poll_repo(repo)
+            except Exception as error:  # noqa: BLE001 - usually the network; keep watching
+                self.notifier.line(f"{repo}: poll failed, will retry: {error}")
+
+    def wait(self, timeout: float | None = None) -> None:
+        """Block until the running tasks end."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for threads in list(self._tasks.values()):
+            for thread in threads:
+                thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+
+    def _poll_repo(self, repo: str) -> None:
+        running = [thread for thread in self._tasks.get(repo, []) if thread.is_alive()]
+        self._tasks[repo] = running
+        if repo not in self._recovered and not running:
+            self._recover(repo)
+            self._recovered.add(repo)
+        free = self.tasks_per_repo - len(running)
+        if free <= 0:
+            return
+        ready = self.github.list_issues(repo, READY)
+        seen: dict[int, bool] = {}
+
+        def resolved(number: int) -> bool:
+            if number not in seen:
+                seen[number] = is_resolved(self.github.get_issue(repo, number))
+            return seen[number]
+
+        for issue in eligible_issues(ready, self.config.allowlist, resolved, limit=free):
+            self.notifier.line(f"{repo}#{issue.number} {issue.title}: starting")
+            thread = threading.Thread(
+                target=self._task, args=(repo, issue), name=f"{repo}#{issue.number}", daemon=True
+            )
+            running.append(thread)
+            thread.start()
+
+    def _task(self, repo: str, issue: Issue) -> None:
+        try:
+            outcome = self.run_issue(repo, issue)
+        except Exception as error:  # noqa: BLE001 - the pipeline should never raise
+            self.notifier.line(f"{repo}#{issue.number}: run crashed: {error}")
+            return
+        self.notifier.outcome(outcome)
+        if not outcome.label_set:
+            # GitHub was unreachable; recovery relabels the issue on a later pass.
+            self._recovered.discard(repo)
+
+    def _recover(self, repo: str) -> None:
+        """Issues left `agent-in-progress` by an interrupted watcher become failed."""
+        for issue in self.github.list_issues(repo, IN_PROGRESS):
+            self.github.set_state(repo, issue.number, FAILED)
+            self.github.comment(
+                repo, issue.number,
+                "The dstack watcher was interrupted while working on this issue. "
+                "Re-add `ready-for-agent` to retry.",
+            )  # fmt: skip
+            self.notifier.line(f"{repo}#{issue.number}: was left in progress, marked {FAILED}")

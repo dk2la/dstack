@@ -1,0 +1,121 @@
+"""Private clones of the target repos, and one worktree per running task.
+
+Everything lives under the dstack state directory (~/.dstack), so the
+user's own checkouts are never touched.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+ISSUE_BRANCH_PREFIX = "issue-"
+
+
+class WorkspaceError(Exception):
+    """A git operation failed."""
+
+
+def branch_name(number: int, title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].rstrip("-")
+    return f"{ISSUE_BRANCH_PREFIX}{number}-{slug}" if slug else f"{ISSUE_BRANCH_PREFIX}{number}"
+
+
+def _gh_clone(repo: str, target: Path) -> None:
+    done = subprocess.run(
+        ["gh", "repo", "clone", repo, str(target)], capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        raise WorkspaceError(done.stderr.strip() or f"could not clone {repo}")
+
+
+class Workspace:
+    def __init__(self, home: Path, clone: Callable[[str, Path], None] = _gh_clone) -> None:
+        self.home = home
+        self._clone = clone
+
+    def clone_path(self, repo: str) -> Path:
+        return self.home / "repos" / repo
+
+    def ensure_clone(self, repo: str) -> Path:
+        """Clone the repo if needed and bring its remote branches up to date."""
+        path = self.clone_path(repo)
+        if not (path / ".git").exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._clone(repo, path)
+        else:
+            _git(path, "fetch", "origin", "--prune")
+        return path
+
+    def create_worktree(self, repo: str, branch: str, base: str) -> Path:
+        """A fresh worktree on `branch`, started from the remote `base`.
+
+        If the branch is already on the remote (a retried issue), the
+        worktree continues from it so the earlier work and its pull request
+        are kept.
+        """
+        clone = self.ensure_clone(repo)
+        path = self.home / "worktrees" / f"{repo.replace('/', '--')}--{branch}"
+        self._discard(clone, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if _git(clone, "branch", "--remotes", "--list", f"origin/{branch}"):
+            start = f"origin/{branch}"
+        elif _git(clone, "branch", "--list", branch):
+            # Commits a failed run could not push; see remove_worktree.
+            _git(clone, "worktree", "add", str(path), branch)
+            return path
+        else:
+            start = f"origin/{base}"
+        _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), start)
+        return path
+
+    def commits_ahead(self, worktree: Path, base: str) -> int:
+        return int(_git(worktree, "rev-list", "--count", f"origin/{base}..HEAD"))
+
+    def push(self, worktree: Path, branch: str) -> None:
+        if not branch.startswith(ISSUE_BRANCH_PREFIX):
+            raise WorkspaceError(f"refusing to push {branch}: dstack only pushes issue branches")
+        _git(worktree, "push", "origin", f"HEAD:refs/heads/{branch}")
+
+    def remove_worktree(
+        self, repo: str, worktree: Path, branch: str, keep_branch: bool = False
+    ) -> None:
+        """Delete the worktree and its local branch.
+
+        `keep_branch` leaves the branch in the clone, for commits that could
+        not be pushed; the next worktree for that branch continues from it.
+        """
+        clone = self.clone_path(repo)
+        self._discard(clone, worktree)
+        if not keep_branch:
+            subprocess.run(["git", "branch", "-D", branch], cwd=clone, capture_output=True)
+
+    def clear_worktrees(self) -> None:
+        """Delete every worktree; used at start-up, when none can be in use."""
+        shutil.rmtree(self.home / "worktrees", ignore_errors=True)
+        repos = self.home / "repos"
+        for git_dir in repos.glob("*/*/.git"):
+            subprocess.run(["git", "worktree", "prune"], cwd=git_dir.parent, capture_output=True)
+
+    def _discard(self, clone: Path, worktree: Path) -> None:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree)],
+            cwd=clone, capture_output=True,
+        )  # fmt: skip
+        shutil.rmtree(worktree, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=clone, capture_output=True)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=600
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise WorkspaceError(f"git {args[0]}: {error}") from error
+    if done.returncode != 0:
+        raise WorkspaceError(done.stderr.strip() or f"git {args[0]} failed")
+    return done.stdout.strip()

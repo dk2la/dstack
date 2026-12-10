@@ -1,0 +1,204 @@
+"""The `dstack` command: add, watch and status."""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+from dstack import config as cfg
+from dstack.agent import Agent
+from dstack.config import Config, ConfigError
+from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue
+from dstack.notify import Notifier
+from dstack.pipeline import Pipeline
+from dstack.watcher import AlreadyRunning, Watcher, blockers, is_resolved, watcher_lock
+from dstack.workspace import Workspace, WorkspaceError
+
+RECENT_RESULTS = 5
+
+
+class SetupGitHub(Protocol):
+    def default_branch(self, repo: str) -> str: ...
+    def ensure_labels(self, repo: str) -> list[str]: ...
+    def branch_exists(self, repo: str, branch: str) -> bool: ...
+    def create_branch(self, repo: str, branch: str, from_branch: str) -> None: ...
+    def protect_branch(self, repo: str, branch: str) -> str | None: ...
+
+
+class Cloner(Protocol):
+    def ensure_clone(self, repo: str) -> Path: ...
+
+
+class StatusGitHub(Protocol):
+    def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
+    def get_issue(self, repo: str, number: int) -> Issue | None: ...
+
+
+def add_repo_command(
+    repo: str,
+    config_path: Path,
+    github: SetupGitHub,
+    workspace: Cloner,
+    say: Callable[[str], Any] = print,
+) -> int:
+    """Set a repo up for the watcher, then register it. Safe to repeat."""
+    if not cfg.REPO_PATTERN.match(repo):
+        say(f"error: {repo!r} is not an owner/repo name")
+        return 2
+    try:
+        config = cfg.load_config(config_path)
+        develop, release = config.integration_branch, config.release_branch
+
+        default = github.default_branch(repo)
+        if not default:
+            say(f"error: {repo} has no commits yet; push an initial commit first")
+            return 1
+        clone = workspace.ensure_clone(repo)
+        say(f"cloned to {clone}")
+
+        created = github.ensure_labels(repo)
+        say(f"labels created: {', '.join(created)}" if created else "labels already present")
+
+        has_release = github.branch_exists(repo, release)
+        if github.branch_exists(repo, develop):
+            say(f"branch {develop} already exists")
+        else:
+            source = release if has_release else default
+            github.create_branch(repo, develop, source)
+            say(f"branch {develop} created from {source}")
+
+        if not has_release:
+            say(
+                f"warning: {repo} has no `{release}` branch (its default is `{default}`), "
+                f"so nothing was protected and no release pull request can be opened. "
+                f"Set release_branch in {config_path.name} if that is your release branch."
+            )
+        else:
+            refusal = github.protect_branch(repo, release)
+            if refusal is None:
+                say(f"branch {release} protected: changes need a pull request")
+            else:
+                say(
+                    f"warning: GitHub refused to protect `{release}`: {refusal}\n"
+                    f"         dstack itself never pushes or merges there, "
+                    f"but nothing else enforces it."
+                )
+
+        if cfg.add_repo(config_path, repo):
+            say(f"registered {repo} in {config_path}")
+        else:
+            say(f"{repo} was already registered")
+        return 0
+    except (GitHubError, WorkspaceError, ConfigError) as error:
+        say(f"error: {error}")
+        return 1
+
+
+def status_report(config: Config, github: StatusGitHub) -> str:
+    if not config.repos:
+        return "No repos registered. Add one with: dstack add owner/repo"
+    allowed = {name.lower() for name in config.allowlist}
+    lines: list[str] = []
+    for repo in config.repos:
+        lines.append(repo)
+        try:
+            lines += _repo_status(repo, allowed, github)
+        except GitHubError as error:
+            lines.append(f"  unreachable: {error}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _repo_status(repo: str, allowed: set[str], github: StatusGitHub) -> list[str]:
+    queue = sorted(github.list_issues(repo, READY), key=lambda i: (i.created_at, i.number))
+    running = github.list_issues(repo, IN_PROGRESS)
+    results = [
+        (label, issue)
+        for label, state in ((DONE, "all"), (FAILED, "open"), (NEEDS_INFO, "open"))
+        for issue in github.list_issues(repo, label, state)
+    ]
+    results.sort(key=lambda pair: pair[1].updated_at, reverse=True)
+
+    lines = ["  Queue"]
+    for issue in queue:
+        note = ""
+        if issue.author.lower() not in allowed:
+            note = f"skipped: {issue.author} is not on the allowlist"
+        else:
+            open_blockers = [
+                number
+                for number in blockers(issue.body)
+                if not is_resolved(github.get_issue(repo, number))
+            ]
+            if open_blockers:
+                note = "blocked by " + ", ".join(f"#{number}" for number in open_blockers)
+        lines.append(f"    #{issue.number} {issue.title}" + (f"  ({note})" if note else ""))
+    if not queue:
+        lines.append("    (empty)")
+    lines.append("  Running")
+    lines += [f"    #{issue.number} {issue.title}" for issue in running] or ["    (nothing)"]
+    lines.append("  Recent results")
+    lines += [
+        f"    #{issue.number} {issue.title}  [{label}]"
+        for label, issue in results[:RECENT_RESULTS]
+    ] or ["    (none)"]
+    return lines
+
+
+def watch_command(once: bool) -> int:
+    config = cfg.load_config(cfg.config_path())
+    notifier = Notifier()
+    if not config.repos:
+        notifier.line("no repos registered; add one with: dstack add owner/repo")
+        return 1
+    home = cfg.state_dir()
+    github, workspace, agent = GitHub(), Workspace(home), Agent()
+    pipeline = Pipeline(config, github, workspace, agent, cfg.runs_dir())
+    watcher = Watcher(config, github, workspace, agent, pipeline.run, notifier)
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with watcher_lock(home / "watch.lock"):
+            every = "one pass" if once else f"every {config.poll_interval_seconds}s"
+            notifier.line(f"watching {', '.join(config.repos)} ({every})")
+            watcher.run(once=once)
+    except AlreadyRunning as error:
+        notifier.line(f"error: {error}")
+        return 1
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="dstack",
+        description="Watch GitHub issues and run Claude agents to implement them.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="register a repo and set it up for the watcher")
+    add.add_argument("repo", metavar="owner/repo")
+    watch = commands.add_parser("watch", help="poll the registered repos and work their queues")
+    watch.add_argument("--once", action="store_true", help="do a single pass, then exit")
+    commands.add_parser("status", help="show each repo's queue, running task and recent results")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "add":
+            code = add_repo_command(
+                args.repo, cfg.config_path(), GitHub(), Workspace(cfg.state_dir())
+            )
+        elif args.command == "watch":
+            code = watch_command(args.once)
+        else:
+            print(status_report(cfg.load_config(cfg.config_path()), GitHub()))
+            code = 0
+    except ConfigError as error:
+        print(f"error: {error}", file=sys.stderr)
+        code = 1
+    sys.exit(code)

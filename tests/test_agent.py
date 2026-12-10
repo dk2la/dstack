@@ -1,0 +1,141 @@
+import json
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from dstack.agent import Agent
+
+SCHEMA = {"type": "object", "properties": {"status": {"type": "string"}}}
+
+
+@pytest.fixture
+def fake_claude(tmp_path: Path):
+    """Builds a stand-in for the `claude` executable from a Python body."""
+
+    def build(body: str) -> Agent:
+        script = tmp_path / "fake-claude"
+        script.write_text(f"#!{sys.executable}\nimport json, sys, time\n{body}\n")
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        return Agent(command=[str(script)])
+
+    return build
+
+
+def result_line(**fields: object) -> str:
+    line = {"type": "result", "subtype": "success", "is_error": False, **fields}
+    return f"print(json.dumps({line!r}))"
+
+
+def test_returns_the_structured_output_of_a_successful_session(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print(json.dumps({'type': 'assistant', 'message': 'working'}))\n"
+        + result_line(structured_output={"status": "done"})
+    )
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=30, log_path=tmp_path / "run.log")
+
+    assert run.ok
+    assert run.output == {"status": "done"}
+
+
+def test_passes_prompt_schema_and_auto_mode_and_runs_in_the_worktree(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "import os\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,"
+        " 'structured_output': {'argv': sys.argv[1:], 'cwd': os.getcwd()}}))"
+    )
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    run = agent.run("the prompt", worktree, SCHEMA, timeout_seconds=30, log_path=tmp_path / "l")
+
+    argv = run.output["argv"]
+    assert argv[argv.index("-p") + 1] == "the prompt"
+    assert argv[argv.index("--permission-mode") + 1] == "auto"
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == SCHEMA
+    assert Path(run.output["cwd"]).resolve() == worktree.resolve()
+
+
+def test_the_log_keeps_everything_the_session_printed(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print('{\"type\": \"assistant\"}')\n"
+        "print('a warning', file=sys.stderr)\n" + result_line(structured_output={})
+    )
+    log = tmp_path / "runs" / "deep" / "run.log"
+
+    agent.run("first", tmp_path, SCHEMA, timeout_seconds=30, log_path=log)
+    agent.run("second", tmp_path, SCHEMA, timeout_seconds=30, log_path=log)
+
+    text = log.read_text()
+    assert text.count('"type": "assistant"') == 2
+    assert "a warning" in text
+
+
+def test_a_session_that_reports_an_error_is_not_ok(fake_claude, tmp_path: Path):
+    agent = fake_claude(result_line(is_error=True, result="Credit balance is too low"))
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=30, log_path=tmp_path / "l")
+
+    assert not run.ok
+    assert "Credit balance is too low" in run.error
+
+
+def test_a_session_that_dies_without_a_result_is_not_ok(fake_claude, tmp_path: Path):
+    agent = fake_claude("print('boom', file=sys.stderr)\nsys.exit(3)")
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=30, log_path=tmp_path / "l")
+
+    assert not run.ok
+    assert "3" in run.error
+    assert not run.timed_out
+
+
+def test_a_result_without_structured_output_is_not_ok(fake_claude, tmp_path: Path):
+    agent = fake_claude(result_line(result="I did things"))
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=30, log_path=tmp_path / "l")
+
+    assert not run.ok
+
+
+def test_a_session_past_its_timeout_is_stopped(fake_claude, tmp_path: Path):
+    agent = fake_claude("time.sleep(60)")
+    started = time.monotonic()
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=0.5, log_path=tmp_path / "l")
+
+    assert time.monotonic() - started < 20
+    assert not run.ok
+    assert run.timed_out
+
+
+def test_stop_all_ends_running_sessions(fake_claude, tmp_path: Path):
+    agent = fake_claude("time.sleep(60)")
+    runs = []
+    thread = threading.Thread(
+        target=lambda: runs.append(
+            agent.run("do it", tmp_path, SCHEMA, timeout_seconds=60, log_path=tmp_path / "l")
+        )
+    )
+    thread.start()
+    time.sleep(0.5)
+
+    agent.stop_all()
+    thread.join(timeout=20)
+
+    assert not thread.is_alive()
+    assert not runs[0].ok
+    assert runs[0].interrupted
+
+
+def test_a_missing_claude_executable_is_reported(tmp_path: Path):
+    agent = Agent(command=[str(tmp_path / "no-such-claude")])
+
+    run = agent.run("do it", tmp_path, SCHEMA, timeout_seconds=5, log_path=tmp_path / "l")
+
+    assert not run.ok
+    assert "no-such-claude" in run.error
