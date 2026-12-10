@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import signal
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -175,6 +177,26 @@ def watch_command(once: bool) -> int:
     return 0
 
 
+def missing_tools(command: str, which: Callable[[str], Any] = shutil.which) -> list[str]:
+    """What must be installed before `command` can work, as messages for the user."""
+    problems = []
+    if not which("git"):
+        problems.append("git is not installed")
+    if not which("gh"):
+        problems.append("the GitHub CLI (gh) is not installed: https://cli.github.com")
+    if command == "watch" and not which("claude"):
+        problems.append("Claude Code (claude) is not installed: https://claude.com/claude-code")
+    return problems
+
+
+def _signed_out_of_github() -> bool:
+    try:
+        done = subprocess.run(["gh", "auth", "status"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False  # let the real call report what is wrong
+    return done.returncode != 0
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="dstack",
@@ -187,6 +209,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     watch.add_argument("--once", action="store_true", help="do a single pass, then exit")
     commands.add_parser("status", help="show each repo's queue, running task and recent results")
     args = parser.parse_args(argv)
+
+    problems = missing_tools(args.command)
+    if not problems and _signed_out_of_github():
+        problems = ["the GitHub CLI is not signed in: run `gh auth login`"]
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        sys.exit(1)
 
     try:
         if args.command == "add":

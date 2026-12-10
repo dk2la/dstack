@@ -149,6 +149,20 @@ def test_status_reports_an_unreachable_repo_without_failing():
     assert "unreachable" in report
 
 
+def test_missing_tools_are_named_for_the_command_that_needs_them():
+    from dstack.cli import missing_tools
+
+    def nothing_installed(_: str) -> None:
+        return None
+
+    def only_git_and_gh(name: str) -> str | None:
+        return name if name in ("git", "gh") else None
+
+    assert len(missing_tools("status", nothing_installed)) == 2
+    assert missing_tools("status", only_git_and_gh) == []
+    assert "claude" in missing_tools("watch", only_git_and_gh)[0]
+
+
 @pytest.mark.parametrize("argv", [["--help"], ["watch", "--help"]])
 def test_help_is_available(argv: list[str], capsys: pytest.CaptureFixture[str]):
     from dstack.cli import main
