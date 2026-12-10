@@ -1,6 +1,6 @@
 [project]
 name = "dstack"
-version = "0.1.0"
+version = "0.1.1"
 description = "Watches GitHub issues and runs Claude agents to implement, review and merge them"
 readme = "README.md"
 requires-python = ">=3.11"
