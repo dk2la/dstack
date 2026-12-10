@@ -86,25 +86,31 @@ def test_pushed_commits_reach_the_remote(workspace: Workspace, remote: Path):
     assert git(remote, "log", "-1", "--format=%s", "issue-1-x") == "feature"
 
 
-def test_a_retry_continues_from_the_branch_already_on_the_remote(workspace: Workspace):
+def test_a_retry_starts_fresh_and_replaces_the_branch_on_the_remote(
+    workspace: Workspace, remote: Path
+):
     first = workspace.create_worktree("dk2la/demo", "issue-1-x", "develop")
-    commit(first, "feature.txt", "half done")
+    commit(first, "old.txt", "first attempt")
     workspace.push(first, "issue-1-x")
     workspace.remove_worktree("dk2la/demo", first, "issue-1-x")
 
     second = workspace.create_worktree("dk2la/demo", "issue-1-x", "develop")
+    assert not (second / "old.txt").exists()
+    commit(second, "new.txt", "second attempt")
+    workspace.push(second, "issue-1-x")
 
-    assert (second / "feature.txt").exists()
+    assert git(remote, "log", "--format=%s", "develop..issue-1-x") == "second attempt"
 
 
-def test_unpushed_commits_kept_in_the_clone_are_continued(workspace: Workspace):
+def test_unpushed_commits_are_saved_where_a_retry_cannot_overwrite_them(workspace: Workspace):
     first = workspace.create_worktree("dk2la/demo", "issue-1-x", "develop")
     commit(first, "feature.txt", "never pushed")
     workspace.remove_worktree("dk2la/demo", first, "issue-1-x", keep_branch=True)
 
-    second = workspace.create_worktree("dk2la/demo", "issue-1-x", "develop")
+    workspace.create_worktree("dk2la/demo", "issue-1-x", "develop")
 
-    assert (second / "feature.txt").exists()
+    clone = workspace.clone_path("dk2la/demo")
+    assert git(clone, "log", "-1", "--format=%s", "unpushed/issue-1-x") == "never pushed"
 
 
 def test_removing_a_worktree_deletes_it_and_its_local_branch(workspace: Workspace):

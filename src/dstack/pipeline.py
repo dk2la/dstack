@@ -275,8 +275,8 @@ class _Run:
             lines.append(f"Commits so far are on branch `{self.branch}`.")
         elif self.unpushed:
             lines.append(
-                f"Commits so far could not be pushed; they are kept on branch `{self.branch}` "
-                "in dstack's private clone and a retry continues from them."
+f"Commits so far could not be pushed; they are kept on branch "
+                f"`unpushed/{self.branch}` in dstack's private clone."
             )
         lines += ["", "Re-add `ready-for-agent` to retry."]
         outcome = self._outcome("failed", reason)
@@ -353,7 +353,7 @@ class _Run:
 
 You are running unattended; nobody can answer questions during this session.
 
-- Your working directory is a git worktree on branch `{self.branch}`, created from `{self.base}`. If it already holds commits, they are an earlier attempt at this issue: build on them or replace them. Work only inside it.
+- Your working directory is a git worktree on branch `{self.branch}`, created from `{self.base}`. Work only inside it.
 - Commit your work to this branch. Do not push, do not open a pull request, do not switch branches, and do not change the issue's labels: the caller does all of that.
 - If the issue is too vague to implement responsibly, change nothing and finish with status `needs_info`, putting your questions in `questions`.
 - If you cannot finish for another reason, finish with status `failed` and explain why in `summary`.

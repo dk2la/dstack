@@ -51,7 +51,7 @@ ready-for-agent ──> agent-in-progress ──┬──> agent-done      merge
 | `needs-info` | The issue was too vague | Answer in a comment, re-add `ready-for-agent` |
 | `agent-failed` | The run failed, timed out, was interrupted, or was left with blocking review findings or red CI | Read the issue comment, then re-add `ready-for-agent` to retry |
 
-There are no automatic retries. A retry continues from the issue's branch if it is still on GitHub, so delete the branch to start over.
+There are no automatic retries. A retry starts fresh from `develop` and replaces the earlier attempt's branch.
 
 ## Branch flow
 
