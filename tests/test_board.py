@@ -17,7 +17,6 @@ from dstack.github import Issue
 from dstack.pipeline import Outcome
 from dstack.ui import UiServer
 from dstack.watcher import Watcher
-
 from dstack.workspace import branch_name
 
 from .fakes import FakeAgent, FakeGitHub, FakeNotifier, FakePr, FakeWorkspace, make_issue
@@ -51,7 +50,9 @@ class Page:
         body = "Release\n" + "".join(f"- Closes #{n}: something\n" for n in range(50, 50 + closes))
         return self.open_pr(repo, "develop", "master", "Release", body, created_at)
 
-    def open_issue_pr(self, repo: str, number: int, created_at: str = "2026-02-01T00:00:00Z") -> FakePr:
+    def open_issue_pr(
+        self, repo: str, number: int, created_at: str = "2026-02-01T00:00:00Z"
+    ) -> FakePr:
         """The open pull request of an issue's own branch."""
         issue = self.github.issues[(repo, number)]
         head = branch_name(issue.number, issue.title)
@@ -60,8 +61,8 @@ class Page:
     def open_pr(
         self, repo: str, head: str, base: str, title: str, body: str, created_at: str
     ) -> FakePr:
-        number = self.github.create_pr(repo, head, base, title, body).number
-        pr = next(pr for pr in self.github.prs if pr.number == number)
+        """An open pull request, as the fake GitHub holds it, created at the given time."""
+        pr = self.github.pr_numbered(self.github.create_pr(repo, head, base, title, body).number)
         pr.created_at = created_at
         return pr
 

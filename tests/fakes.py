@@ -111,20 +111,20 @@ class FakeGitHub:
         self.prs.append(pr)
         return pr.record()
 
-    def _pr(self, number: int) -> FakePr:
+    def pr_numbered(self, number: int) -> FakePr:
         return next(pr for pr in self.prs if pr.number == number)
 
     def edit_pr_body(self, repo: str, number: int, body: str) -> None:
         self._check("edit_pr_body")
-        self._pr(number).body = body
+        self.pr_numbered(number).body = body
 
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         self._check("comment_pr")
-        self._pr(number).comments.append(body)
+        self.pr_numbered(number).comments.append(body)
 
     def merge_pr(self, repo: str, number: int) -> None:
         self._check("merge_pr")
-        self._pr(number).state = "merged"
+        self.pr_numbered(number).state = "merged"
 
     def wait_for_ci(self, repo: str, number: int, timeout_seconds: float) -> CiResult:
         self._check("wait_for_ci")

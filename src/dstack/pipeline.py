@@ -12,7 +12,16 @@ from typing import Any, Literal, Protocol
 
 from dstack.agent import AgentRun
 from dstack.config import Config
-from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
+from dstack.github import (
+    DONE,
+    FAILED,
+    IN_PROGRESS,
+    NEEDS_INFO,
+    CiResult,
+    Issue,
+    PullRequest,
+    closed_issues,
+)
 from dstack.workspace import branch_name
 
 IMPLEMENT_SCHEMA: dict[str, Any] = {
@@ -97,11 +106,6 @@ class _Failed(Exception):
         super().__init__(reason)
         self.reason = reason
         self.pr = pr
-
-
-def closed_issues(body: str) -> set[int]:
-    """The issues a pull request's body says it closes, as `Closes #N`."""
-    return {int(number) for number in re.findall(r"Closes #(\d+)", body)}
 
 
 def release_body(existing: str, issue: Issue) -> str:

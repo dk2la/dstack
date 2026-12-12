@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -53,6 +54,11 @@ class PullRequest:
     body: str = ""
     title: str = ""
     created_at: str = ""
+
+
+def closed_issues(body: str) -> set[int]:
+    """The issues a pull request's body says it closes, as `Closes #N`."""
+    return {int(number) for number in re.findall(r"Closes #(\d+)", body)}
 
 
 def wait_for_ci(
@@ -196,8 +202,8 @@ class GitHub:
             number=found[0]["number"],
             url=found[0]["url"],
             body=found[0]["body"] or "",
-            title=found[0].get("title") or "",
-            created_at=found[0].get("createdAt") or "",
+            title=found[0]["title"] or "",
+            created_at=found[0]["createdAt"] or "",
         )
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
