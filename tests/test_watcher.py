@@ -29,7 +29,7 @@ class World:
         self.naps: list[float] = []
         self.watcher = self.build(self.pipeline.run)
 
-    def build(self, run_issue, on_sleep=None) -> Watcher:
+    def build(self, run_issue, on_sleep=None, on_pass_end=None) -> Watcher:
         def nap(seconds: float) -> None:
             self.naps.append(seconds)
             if on_sleep:
@@ -37,7 +37,7 @@ class World:
 
         return Watcher(
             self.config, self.github, self.workspace, self.agent, run_issue,
-            self.notifier, sleep=nap,
+            self.notifier, sleep=nap, on_pass_end=on_pass_end,
         )  # fmt: skip
 
 
@@ -239,3 +239,46 @@ def test_notifier_writes_a_terminal_line(tmp_path: Path):
     notifier.outcome(Outcome(DEMO, make_issue(7), "done", "merged", tmp_path / "x.log"))
 
     assert "dk2la/demo#7" in stream.getvalue()
+
+
+def test_the_end_of_pass_hook_is_called_once_per_pass(tmp_path: Path):
+    world = World(tmp_path, [DEMO, OTHER])
+    passes: list[int] = []
+    watcher = world.build(world.pipeline.run, on_pass_end=lambda: passes.append(len(passes)))
+
+    watcher.poll()
+    assert passes == [0]
+
+    watcher.poll()
+    assert passes == [0, 1]
+
+
+def test_the_hook_runs_after_the_repos_have_been_polled(world: World):
+    world.github.add(DEMO, make_issue(3, labels=("agent-in-progress",)))
+    seen: list[tuple[str, ...]] = []
+    watcher = world.build(world.pipeline.run, on_pass_end=lambda: seen.append(world.github.labels(3)))
+
+    watcher.poll()
+
+    assert seen == [("agent-failed",)]
+
+
+def test_a_hook_that_raises_does_not_stop_the_watcher(world: World):
+    world.github.add(DEMO, make_issue(1))
+    naps = 0
+
+    def broken() -> None:
+        raise RuntimeError("board fell over")
+
+    def on_sleep() -> None:
+        nonlocal naps
+        naps += 1
+        if naps == 2:
+            raise KeyboardInterrupt
+
+    watcher = world.build(world.pipeline.run, on_sleep, on_pass_end=broken)
+    watcher.run()
+
+    assert world.naps == [60, 60]
+    assert world.github.labels(1) == ("agent-done",)
+    assert any("board fell over" in line for line in world.notifier.lines)

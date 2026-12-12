@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from dstack.board import Board
 from dstack.cli import add_repo_command, parse_args, run_watch, status_report
 from dstack.config import Config, load_config
 
@@ -199,6 +200,10 @@ class StubWatcher:
             self.seen = self.during()
 
 
+def empty_board() -> Board:
+    return Board(Config(repos=[DEMO]), FakeGitHub())
+
+
 def page_url(notifier: FakeNotifier) -> str:
     return next(line.split("page: ")[1] for line in notifier.lines if "page: " in line)
 
@@ -241,7 +246,7 @@ def test_watch_with_ui_serves_the_page_while_the_watcher_runs(tmp_path: Path, on
 
     code = run_watch(
         Config(repos=[DEMO]), watcher, notifier, tmp_path,
-        once=once, ui_port=0, open_browser=opened.append,
+        once=once, ui_port=0, board=empty_board(), open_browser=opened.append,
     )  # fmt: skip
 
     assert code == 0
@@ -258,7 +263,8 @@ def test_a_browser_that_will_not_open_is_not_an_error(tmp_path: Path):
     notifier, watcher = FakeNotifier(), StubWatcher()
 
     code = run_watch(
-        Config(repos=[DEMO]), watcher, notifier, tmp_path, ui_port=0, open_browser=no_browser
+        Config(repos=[DEMO]), watcher, notifier, tmp_path,
+        ui_port=0, board=empty_board(), open_browser=no_browser,
     )
 
     assert code == 0
@@ -275,7 +281,7 @@ def test_the_page_stops_when_the_watcher_is_interrupted(tmp_path: Path):
     with pytest.raises(KeyboardInterrupt):
         run_watch(
             Config(repos=[DEMO]), StubWatcher(during=interrupt), notifier, tmp_path,
-            ui_port=0, open_browser=lambda url: None,
+            ui_port=0, board=empty_board(), open_browser=lambda url: None,
         )  # fmt: skip
 
     assert not is_listening(page_url(notifier))
@@ -291,7 +297,7 @@ def test_a_taken_port_stops_the_command_before_the_watcher_starts(tmp_path: Path
 
         code = run_watch(
             Config(repos=[DEMO]), watcher, notifier, tmp_path,
-            ui_port=port, open_browser=opened.append,
+            ui_port=port, board=empty_board(), open_browser=opened.append,
         )  # fmt: skip
 
     assert code == 1
@@ -311,7 +317,7 @@ def test_the_page_does_not_outlive_a_watcher_that_could_not_take_the_lock(tmp_pa
     with watcher_lock(tmp_path / "watch.lock"):
         code = run_watch(
             Config(repos=[DEMO]), watcher, notifier, tmp_path,
-            ui_port=port, open_browser=opened.append,
+            ui_port=port, board=empty_board(), open_browser=opened.append,
         )  # fmt: skip
 
     assert code == 1

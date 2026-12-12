@@ -33,7 +33,17 @@ Stop the watcher with Ctrl-C. Running agent sessions are ended and their issues 
 - The page listens on this machine only, so there is no login.
 - It stops when the watcher stops; with `--once`, when the pass finishes. A page that has lost the watcher says "Watcher not reachable" and keeps showing the last data it received.
 
-For now the page lists the watched repos. It follows your system's light or dark setting.
+The page is a board with four columns across every watched repo:
+
+- **Queued**: every open `ready-for-agent` issue, oldest first, with the same notes `dstack status` gives: the open issues that block it, or that its author is not on the allowlist.
+- **Working**: every open `agent-in-progress` issue.
+- **Needs you** and **Done** are empty for now.
+
+Each card shows its repo and the issue title, and links to the issue on GitHub. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+
+The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
+
+The page follows your system's light or dark setting.
 
 ## Which issues are picked up
 

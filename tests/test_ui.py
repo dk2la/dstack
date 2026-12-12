@@ -7,14 +7,22 @@ from collections.abc import Iterator
 
 import pytest
 
+from dstack.board import Board
+from dstack.config import Config
 from dstack.ui import PortUnavailable, UiServer
+
+from .fakes import FakeGitHub
 
 DEMO, OTHER = "dk2la/demo", "dk2la/other"
 
 
+def board(*repos: str) -> Board:
+    return Board(Config(repos=list(repos)), FakeGitHub())
+
+
 @pytest.fixture
 def server() -> Iterator[UiServer]:
-    server = UiServer([DEMO, OTHER], port=0)
+    server = UiServer(board(DEMO, OTHER), port=0)
     server.start()
     yield server
     server.close()
@@ -111,13 +119,19 @@ def test_a_request_addressed_to_another_name_is_refused(server: UiServer, host: 
     assert status_for_host(server, host) == 403
 
 
-def test_a_bug_in_the_handler_is_not_swallowed(
-    server: UiServer, capfd: pytest.CaptureFixture[str]
-):
-    server._board["broken"] = object()  # pyright: ignore[reportPrivateUsage]
+class BrokenBoard:
+    def snapshot(self) -> dict[str, object]:
+        return {"broken": object()}
 
-    with pytest.raises(OSError):
-        get(server, "/api/board")
+
+def test_a_bug_in_the_handler_is_not_swallowed(capfd: pytest.CaptureFixture[str]):
+    server = UiServer(BrokenBoard(), port=0)
+    server.start()
+    try:
+        with pytest.raises(OSError):
+            get(server, "/api/board")
+    finally:
+        server.close()
 
     assert "TypeError" in capfd.readouterr().err
 
@@ -142,7 +156,7 @@ def test_a_taken_port_is_reported_by_number(server: UiServer):
     port = server.address[1]
 
     with pytest.raises(PortUnavailable, match=str(port)):
-        UiServer([DEMO], port=port)
+        UiServer(board(DEMO), port=port)
 
 
 @pytest.mark.parametrize("family, host", [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::1")])
@@ -157,11 +171,11 @@ def test_a_port_taken_on_another_local_address_is_reported(family: int, host: st
         port = other.getsockname()[1]
 
         with pytest.raises(PortUnavailable, match=str(port)):
-            UiServer([DEMO], port=port)
+            UiServer(board(DEMO), port=port)
 
 
 def test_a_closed_server_no_longer_answers():
-    server = UiServer([DEMO], port=0)
+    server = UiServer(board(DEMO), port=0)
     server.start()
     port = server.address[1]
 
@@ -172,4 +186,4 @@ def test_a_closed_server_no_longer_answers():
 
 
 def test_a_server_that_never_started_can_be_closed():
-    UiServer([DEMO], port=0).close()
+    UiServer(board(DEMO), port=0).close()

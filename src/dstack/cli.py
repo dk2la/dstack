@@ -15,12 +15,22 @@ from typing import Any, Protocol
 
 from dstack import config as cfg
 from dstack.agent import Agent
+from dstack.board import Board
 from dstack.config import Config, ConfigError
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
-from dstack.ui import DEFAULT_PORT, PortUnavailable, UiServer
-from dstack.watcher import AlreadyRunning, Reporter, Watcher, blockers, is_resolved, watcher_lock
+from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
+from dstack.watcher import (
+    AlreadyRunning,
+    Reporter,
+    Watcher,
+    is_allowed,
+    oldest_first,
+    open_blockers,
+    resolver,
+    watcher_lock,
+)
 from dstack.workspace import Workspace, WorkspaceError
 
 RECENT_RESULTS = 5
@@ -106,20 +116,19 @@ def add_repo_command(
 def status_report(config: Config, github: StatusGitHub) -> str:
     if not config.repos:
         return "No repos registered. Add one with: dstack add owner/repo"
-    allowed = {name.lower() for name in config.allowlist}
     lines: list[str] = []
     for repo in config.repos:
         lines.append(repo)
         try:
-            lines += _repo_status(repo, allowed, github)
+            lines += _repo_status(repo, config.allowlist, github)
         except GitHubError as error:
             lines.append(f"  unreachable: {error}")
         lines.append("")
     return "\n".join(lines).rstrip()
 
 
-def _repo_status(repo: str, allowed: set[str], github: StatusGitHub) -> list[str]:
-    queue = sorted(github.list_issues(repo, READY), key=lambda i: (i.created_at, i.number))
+def _repo_status(repo: str, allowlist: Sequence[str], github: StatusGitHub) -> list[str]:
+    queue = oldest_first(github.list_issues(repo, READY))
     running = github.list_issues(repo, IN_PROGRESS)
     results = [
         (label, issue)
@@ -128,19 +137,16 @@ def _repo_status(repo: str, allowed: set[str], github: StatusGitHub) -> list[str
     ]
     results.sort(key=lambda pair: pair[1].updated_at, reverse=True)
 
+    resolved = resolver(github, repo)
     lines = ["  Queue"]
     for issue in queue:
         note = ""
-        if issue.author.lower() not in allowed:
+        if not is_allowed(issue, allowlist):
             note = f"skipped: {issue.author} is not on the allowlist"
         else:
-            open_blockers = [
-                number
-                for number in blockers(issue.body)
-                if not is_resolved(github.get_issue(repo, number))
-            ]
-            if open_blockers:
-                note = "blocked by " + ", ".join(f"#{number}" for number in open_blockers)
+            blocking = list(open_blockers(issue, resolved))
+            if blocking:
+                note = "blocked by " + ", ".join(f"#{number}" for number in blocking)
         lines.append(f"    #{issue.number} {issue.title}" + (f"  ({note})" if note else ""))
     if not queue:
         lines.append("    (empty)")
@@ -173,14 +179,17 @@ def run_watch(
     *,
     once: bool = False,
     ui_port: int | None = None,
+    board: BoardSource | None = None,
     open_browser: Callable[[str], Any] = webbrowser.open,
 ) -> int:
-    """Run the watcher under its lock; with `ui_port`, serve the page for as long as it runs."""
+    """Run the watcher under its lock; with `ui_port`, serve `board` for as long as it runs."""
     server: UiServer | None = None
     if ui_port is not None:
+        if board is None:
+            raise ValueError("the page needs a board to serve")
         # Bound before the lock and before any polling: no watcher without its page.
         try:
-            server = UiServer(config.repos, ui_port)
+            server = UiServer(board, ui_port)
         except PortUnavailable as error:
             notifier.line(f"error: {error}. Choose another one with --port N.")
             return 1
@@ -217,13 +226,18 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
     home = cfg.state_dir()
     github, workspace, agent = GitHub(), Workspace(home), Agent()
     pipeline = Pipeline(config, github, workspace, agent, cfg.runs_dir())
-    watcher = Watcher(config, github, workspace, agent, pipeline.run, notifier)
+    # Only the page needs the board: without --ui nothing refreshes it and GitHub is not asked.
+    board = Board(config, github) if ui_port is not None else None
+    watcher = Watcher(
+        config, github, workspace, agent, pipeline.run, notifier,
+        on_pass_end=board.refresh if board else None,
+    )  # fmt: skip
 
     def interrupt(*_: object) -> None:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
-    return run_watch(config, watcher, notifier, home, once=once, ui_port=ui_port)
+    return run_watch(config, watcher, notifier, home, once=once, ui_port=ui_port, board=board)
 
 
 def missing_tools(command: str, which: Callable[[str], Any] = shutil.which) -> list[str]:
