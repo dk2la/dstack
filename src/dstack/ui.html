@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dstack</title>
+<style>
+  /* Colours are defined once, here. Each status has exactly one colour. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f4f1;
+    --surface: #fbfbf9;
+    --border: #d9dbd4;
+    --text: #22262b;
+    --muted: #666c74;
+    --status-working: #2f6fb5;
+    --status-done: #2f7d57;
+    --status-needs-you: #a96a0c;
+    --status-failed: #b3403a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171b;
+      --surface: #1c2026;
+      --border: #2e343c;
+      --text: #dfe3e8;
+      --muted: #8d95a0;
+      --status-working: #6aa7e8;
+      --status-done: #63b88c;
+      --status-needs-you: #dba24a;
+      --status-failed: #e2776f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.02em; }
+  h2 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  main { padding: 20px 24px; max-width: 960px; }
+  section { margin-bottom: 28px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  .muted { color: var(--muted); }
+  #notice {
+    margin: 0;
+    padding: 8px 24px;
+    color: var(--status-failed);
+    border-bottom: 1px solid var(--status-failed);
+    background: var(--surface);
+    font-weight: 600;
+  }
+  #repos li {
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    margin-bottom: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+  }
+  #repos .unreachable { margin-left: 10px; color: var(--status-failed); font-family: inherit; }
+  #legend { display: flex; flex-wrap: wrap; gap: 18px; }
+  #legend li { display: flex; align-items: center; gap: 7px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .working { background: var(--status-working); }
+  .done { background: var(--status-done); }
+  .needs-you { background: var(--status-needs-you); }
+  .failed { background: var(--status-failed); }
+</style>
+</head>
+<body>
+<header>
+  <h1>dstack</h1>
+  <span class="muted" id="summary">connecting to the watcher…</span>
+</header>
+<p id="notice" role="alert" hidden>Watcher not reachable. Showing the last data received.</p>
+<main>
+  <section>
+    <h2>Watched repos</h2>
+    <ul id="repos"></ul>
+  </section>
+  <section>
+    <h2>Statuses</h2>
+    <ul id="legend">
+      <li><span class="dot working"></span>Working</li>
+      <li><span class="dot done"></span>Done</li>
+      <li><span class="dot needs-you"></span>Needs you</li>
+      <li><span class="dot failed"></span>Failed</li>
+    </ul>
+  </section>
+</main>
+<script>
+  "use strict";
+  var POLL_MS = 5000;
+  var notice = document.getElementById("notice");
+  var summary = document.getElementById("summary");
+  var repoList = document.getElementById("repos");
+
+  function renderBoard(board) {
+    var repos = board.repos || [];
+    summary.textContent =
+      repos.length === 1 ? "watching 1 repo" : "watching " + repos.length + " repos";
+    repoList.replaceChildren();
+    repos.forEach(function (repo) {
+      var item = document.createElement("li");
+      item.textContent = repo.name;
+      if (repo.reachable === false) {
+        var mark = document.createElement("span");
+        mark.className = "unreachable";
+        mark.textContent = "unreachable";
+        item.appendChild(mark);
+      }
+      repoList.appendChild(item);
+    });
+  }
+
+  // A failed poll only raises the notice: whatever was rendered last stays on screen.
+  function poll() {
+    fetch("/api/board", { cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("status " + response.status);
+        return response.json();
+      })
+      .then(function (board) {
+        renderBoard(board);
+        notice.hidden = true;
+      })
+      .catch(function () {
+        notice.hidden = false;
+        if (!repoList.children.length) summary.textContent = "no data yet";
+      })
+      .finally(function () {
+        setTimeout(poll, POLL_MS);
+      });
+  }
+
+  poll();
+</script>
+</body>
+</html>

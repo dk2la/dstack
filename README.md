@@ -19,10 +19,21 @@ Run every command from this directory with `uv run dstack …`.
 | Command | What it does |
 |---|---|
 | `dstack add owner/repo` | Registers the repo, clones it privately, creates missing labels and `develop`, tries to protect `master`. Safe to repeat. |
-| `dstack watch` | Polls every 60s and works the queue. `--once` does a single pass and exits when its tasks finish. |
+| `dstack watch` | Polls every 60s and works the queue. `--once` does a single pass and exits when its tasks finish. `--ui` also serves a local page (see below); `--port N` chooses its port. |
 | `dstack status` | Read-only view of each repo's queue, running task and recent results. |
 
 Stop the watcher with Ctrl-C. Running agent sessions are ended and their issues become `agent-failed`.
+
+### The page
+
+`dstack watch --ui` runs the watcher as usual and also serves a read-only web page at `http://localhost:4747` for as long as the watcher runs. The address is printed in the terminal and the page opens in your browser.
+
+- `--port N` serves it on another port. It needs `--ui`.
+- If the port is taken, the command says so and exits before the watcher starts.
+- The page listens on this machine only, so there is no login.
+- It stops when the watcher stops; with `--once`, when the pass finishes. A page that has lost the watcher says "Watcher not reachable" and keeps showing the last data it received.
+
+For now the page lists the watched repos. It follows your system's light or dark setting.
 
 ## Which issues are picked up
 
