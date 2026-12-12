@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
 SKILL_TOOL = "Skill"
@@ -11,6 +11,16 @@ AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its curr
 LABEL_LIMIT = 80
 
 Diagram = dict[str, Any]
+Status = Literal["pending", "running", "done", "failed", "skipped"]
+Kind = Literal["session", "skill", "agent"]
+
+
+class Node(TypedDict):
+    id: str
+    stage: str
+    kind: Kind
+    label: str
+    status: Status
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -40,30 +50,30 @@ def parse_log(data: bytes, *, live: bool = False) -> Diagram:
 class _Stage:
     def __init__(self, name: str) -> None:
         self.name = name
-        self.status = "pending"
+        self.status: Status = "pending"
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
-        self.by_call: dict[str, dict[str, Any]] = {}  # the node each call created
-        self.latest_skill: dict[str | None, dict[str, Any]] = {}  # per context
+        self.by_call: dict[str, Node] = {}  # the node each call created
+        self.latest_skill: dict[str | None, Node] = {}  # per context
 
 
-def _node(id: str, stage: str, kind: str, label: str, status: str) -> dict[str, Any]:
+def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
     return {"id": id, "stage": stage, "kind": kind, "label": label, "status": status}
 
 
 class _Run:
     def __init__(self) -> None:
         self.stages = [_Stage(name) for name in STAGES]
-        self.opened = 0  # sessions seen so far; any beyond the stages there are is ignored
+        self.sessions_seen = 0  # sessions seen so far; any beyond the stages there are is ignored
         self.session: str | None = None  # the name of the session being read, if it gave one
         self.arrows: list[dict[str, str]] = []
 
     @property
     def stage(self) -> _Stage | None:
         """The stage of the session being read."""
-        return self.stages[self.opened - 1] if 0 < self.opened <= len(self.stages) else None
+        return self.stages[self.sessions_seen - 1] if 0 < self.sessions_seen <= len(self.stages) else None
 
     def read(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -96,7 +106,7 @@ class _Run:
         session = session if isinstance(session, str) and session else None
         kind = event.get("type")
         started = kind == "system" and event.get("subtype") == "init"
-        if self.opened == 0:
+        if self.sessions_seen == 0:
             new = session is not None or started or kind in ("assistant", "user", "result")
         elif session is None:
             new = started
@@ -108,18 +118,19 @@ class _Run:
         if not new:
             return
         self.session = session
-        self.opened = min(self.opened + 1, len(self.stages) + 1)
+        self.sessions_seen = min(self.sessions_seen + 1, len(self.stages) + 1)
         if self.stage is not None:
             self._set(self.stage, "running")
 
     def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:
         """A tool call. Only a skill or a sub-agent becomes a node."""
-        name, call, given = block.get("name"), block.get("id"), block.get("input")
-        given = given if isinstance(given, dict) else {}
+        name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
+        arguments = arguments if isinstance(arguments, dict) else {}
+        kind: Kind
         if name == SKILL_TOOL:
-            kind, label = "skill", given.get("skill")
+            kind, label = "skill", arguments.get("skill")
         elif isinstance(name, str) and name in AGENT_TOOLS:
-            kind, label = "agent", given.get("description") or given.get("subagent_type")
+            kind, label = "agent", arguments.get("description") or arguments.get("subagent_type")
         else:
             return
         if not isinstance(label, str) or not label.strip():
@@ -132,21 +143,21 @@ class _Run:
         node = _node(f"{stage.name}-{len(stage.nodes)}", stage.name, kind, label, "running")
         stage.nodes.append(node)
         self.arrows.append({"from": caller["id"], "to": node["id"]})
-        if isinstance(call, str):
-            stage.by_call[call] = node
+        if isinstance(call_id, str):
+            stage.by_call[call_id] = node
         if kind == "skill":
             stage.latest_skill[context] = node
 
     def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
-        call = block.get("tool_use_id")
-        node = stage.by_call.get(call) if isinstance(call, str) else None
+        call_id = block.get("tool_use_id")
+        node = stage.by_call.get(call_id) if isinstance(call_id, str) else None
         if node is not None:
             node["status"] = "failed" if block.get("is_error") else "done"
 
-    def _set(self, stage: _Stage, status: str) -> None:
+    def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
 
-    def _end(self, stage: _Stage, status: str) -> None:
+    def _end(self, stage: _Stage, status: Status) -> None:
         """The session is over: nothing in its stage is still running."""
         self._set(stage, status)
         for node in stage.nodes:
@@ -154,12 +165,14 @@ class _Run:
                 node["status"] = status
 
     def diagram(self, live: bool) -> Diagram:
-        if not live:
-            for stage in self.stages:
-                if stage.status == "running":
-                    self._end(stage, "failed")
-                elif stage.status == "pending":
-                    self._set(stage, "skipped")
+        for stage in self.stages:
+            if stage.status in ("done", "failed"):
+                # A call logged after its session's result ended with the session.
+                self._end(stage, stage.status)
+            elif not live and stage.status == "running":
+                self._end(stage, "failed")
+            elif not live and stage.status == "pending":
+                self._set(stage, "skipped")
         return {
             "outcome": self._outcome(live),
             "stages": [
@@ -177,7 +190,12 @@ class _Run:
 
     def _outcome(self, live: bool) -> str:
         """How the run ended, as far as its log can tell: what followed the sessions
-        (the pull request, its checks, the merge) is not in the log."""
+        (the pull request, its checks, the merge) is not in the log.
+
+        The sessions' answers are read the way the pipeline reads them: an implement
+        session that did not finish, or a fix session that left blocking findings,
+        failed the run even though every session ended well.
+        """
         if live:
             return "running"
         statuses = [stage.status for stage in self.stages]
@@ -185,9 +203,16 @@ class _Run:
             return "failed"
         if "done" not in statuses:
             return "unknown"
-        answer = self.stages[0].answer
-        said = answer.get("status") if isinstance(answer, dict) else None
-        return {"needs_info": "needs-info", "failed": "failed"}.get(str(said), "done")
+        implement, _, fix = (stage.answer for stage in self.stages)
+        reported = implement.get("status") if isinstance(implement, dict) else None
+        if reported == "needs_info":
+            return "needs-info"
+        if isinstance(reported, str) and reported != "done":
+            return "failed"
+        left_blocking = fix.get("unresolved_blocking") if isinstance(fix, dict) else None
+        if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
+            return "failed"
+        return "done"
 
 
 def _blocks(event: dict[str, Any]) -> list[dict[str, Any]]:

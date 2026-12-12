@@ -556,7 +556,12 @@
     var badge = element("span", "outcome");
     badge.appendChild(element("span", "dot " + outcome[0]));
     badge.appendChild(element("span", "", outcome[1]));
+    // The log ends with the sessions: the pull request's checks and merge are not in it.
+    badge.title = "As far as the run's log shows; what happened to the pull request afterwards is not in the log.";
     runMeta.replaceChildren(badge);
+    if (run.outcome === "done") {
+      runMeta.appendChild(element("span", "", "sessions only, not the pull request's checks or merge"));
+    }
     if (typeof run.duration_seconds === "number") {
       runMeta.appendChild(element("span", "", "took " + duration(run.duration_seconds)));
     }

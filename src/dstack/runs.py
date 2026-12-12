@@ -19,7 +19,7 @@ def _folder(repo: str) -> str:
     return repo.replace("/", "--")
 
 
-def _named(name: str) -> tuple[int, datetime] | None:
+def _parse_name(name: str) -> tuple[int, datetime] | None:
     """The issue number and start time in a log file's name, if it is one."""
     match = _LOG.fullmatch(name)
     if match is None:
@@ -39,8 +39,8 @@ def latest_runs(runs_dir: Path, repo: str) -> dict[int, str]:
         return {}
     latest: dict[int, tuple[datetime, str]] = {}
     for name in names:
-        if (named := _named(name)) is not None:
-            issue, started = named
+        if (parsed := _parse_name(name)) is not None:
+            issue, started = parsed
             if issue not in latest or (started, name) > latest[issue]:
                 latest[issue] = (started, name)
     return {issue: f"{folder}/{name}" for issue, (_, name) in latest.items()}
@@ -53,8 +53,8 @@ def read_run(runs_dir: Path, run_id: str, *, live: bool = False) -> dict[str, An
     cannot reach any other file, inside the runs folder or outside it.
     """
     folder, _, name = run_id.partition("/")
-    named = _named(name)
-    if named is None or not _FOLDER.fullmatch(folder) or folder in (".", ".."):
+    parsed = _parse_name(name)
+    if parsed is None or not _FOLDER.fullmatch(folder) or folder in (".", ".."):
         return None
     path = runs_dir / folder / name
     try:
@@ -63,7 +63,7 @@ def read_run(runs_dir: Path, run_id: str, *, live: bool = False) -> dict[str, An
         data, ended = path.read_bytes(), path.stat().st_mtime
     except OSError:
         return None
-    issue, started = named
+    issue, started = parsed
     # The pipeline names the file in this machine's local time.
     start = started.astimezone()
     return {

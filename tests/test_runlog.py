@@ -1,5 +1,6 @@
 """The log parser, as a table: a recorded event stream in, a diagram out."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -303,3 +304,61 @@ def test_sessions_that_name_themselves_nowhere_are_told_apart_by_their_start_eve
         "review": "done",
         "fix": "skipped",
     }
+
+
+def events(*recorded_events: dict[str, object]) -> bytes:
+    return b"\n".join(json.dumps(event).encode() for event in recorded_events)
+
+
+def session_result(session: str, answer: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "structured_output": answer,
+        "session_id": session,
+    }
+
+
+@pytest.mark.parametrize(
+    "left_blocking, outcome", [(["a bug"], "failed"), ([], "done"), (["  "], "done")]
+)
+def test_a_fix_session_that_leaves_blocking_findings_failed_the_run(
+    left_blocking: list[str], outcome: str
+):
+    diagram = parse_log(
+        events(
+            session_result("s-implement", {"status": "done", "summary": "", "questions": ""}),
+            session_result("s-review", {"blocking": ["a bug"], "minor": []}),
+            session_result(
+                "s-fix", {"unresolved_blocking": left_blocking, "unresolved_minor": ["a nit"]}
+            ),
+        )
+    )
+
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert diagram["outcome"] == outcome
+
+
+def test_an_implement_session_that_reports_anything_but_done_failed_the_run():
+    diagram = parse_log(events(session_result("s", {"status": "blocked", "summary": "stuck"})))
+
+    assert diagram["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bool):
+    late_call = {
+        "type": "assistant",
+        "session_id": "s",
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "tdd"}}
+            ]
+        },
+    }
+    diagram = parse_log(
+        events(session_result("s", {"status": "done", "summary": ""}), late_call), live=live
+    )
+
+    assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)
