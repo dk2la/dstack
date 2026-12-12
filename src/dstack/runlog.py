@@ -9,6 +9,10 @@ STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order t
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
 LABEL_LIMIT = 80
+COMMAND_LIMIT = 160
+# The argument that says what a command did, the first one a call has: the shell
+# command, the file, the search pattern.
+SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path", "query", "url")
 
 Diagram = dict[str, Any]
 Status = Literal["pending", "running", "done", "failed", "skipped"]
@@ -21,6 +25,7 @@ class Node(TypedDict):
     kind: Kind
     label: str
     status: Status
+    commands: list[str]  # what it ran, in order, one short line each
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -56,11 +61,19 @@ class _Stage:
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
+        self.agents: dict[str, Node] = {}  # the sub-agent each call started
         self.latest_skill: dict[str | None, Node] = {}  # per context
 
 
 def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
-    return {"id": id, "stage": stage, "kind": kind, "label": label, "status": status}
+    return {
+        "id": id,
+        "stage": stage,
+        "kind": kind,
+        "label": label,
+        "status": status,
+        "commands": [],
+    }
 
 
 class _Run:
@@ -123,28 +136,33 @@ class _Run:
             self._set(self.stage, "running")
 
     def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:
-        """A tool call. Only a skill or a sub-agent becomes a node."""
+        """A tool call. A skill or a sub-agent becomes a node; any other call is a
+        command of the node that made it."""
         name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
         arguments = arguments if isinstance(arguments, dict) else {}
+        context = parent if isinstance(parent, str) else None
+        # The caller is the skill last triggered where the call was made; before any
+        # skill, it is the sub-agent the call was made in, or the session itself.
+        caller = stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
         kind: Kind
         if name == SKILL_TOOL:
             kind, label = "skill", arguments.get("skill")
         elif isinstance(name, str) and name in AGENT_TOOLS:
             kind, label = "agent", arguments.get("description") or arguments.get("subagent_type")
         else:
+            if isinstance(name, str) and name.strip():
+                caller["commands"].append(_command(name, arguments))
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
-        context = parent if isinstance(parent, str) else None
-        # The caller is the skill last triggered where the call was made; before any
-        # skill, it is the sub-agent the call was made in, or the session itself.
-        caller = stage.latest_skill.get(context) or stage.by_call.get(context or "", stage.root)
-        label = " ".join(label.split())[:LABEL_LIMIT]
+        label = _one_line(label)[:LABEL_LIMIT]
         node = _node(f"{stage.name}-{len(stage.nodes)}", stage.name, kind, label, "running")
         stage.nodes.append(node)
         self.arrows.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
+            if kind == "agent":
+                stage.agents[call_id] = node
         if kind == "skill":
             stage.latest_skill[context] = node
 
@@ -213,6 +231,26 @@ class _Run:
         if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
             return "failed"
         return "done"
+
+
+def _command(tool: str, arguments: dict[str, Any]) -> str:
+    """One short line for a command: the tool's name and what it was pointed at."""
+    tool = _cut(_one_line(tool), LABEL_LIMIT)
+    for key in SUMMARY_ARGUMENTS:
+        value = arguments.get(key)
+        summary = _one_line(value) if isinstance(value, str) else ""
+        if summary:
+            return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
+    return tool
+
+
+def _cut(text: str, limit: int) -> str:
+    """`text` in at most `limit` characters, the cut marked with an ellipsis."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _blocks(event: dict[str, Any]) -> list[dict[str, Any]]:

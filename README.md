@@ -50,7 +50,8 @@ Clicking a card opens a large panel with the flow diagram of the issue's latest 
 - three columns for the pipeline's stages (implement, review, fix), each marked done, failed, running, not started or skipped. A finished run that needed no fix pass shows fix as skipped;
 - one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
 - arrows meaning "this triggered that", also from a sub-agent to what it started itself;
-- every node coloured by its status, and above the diagram how the run ended and how long it took.
+- every node coloured by its status, and above the diagram how the run ended and how long it took;
+- under the diagram, the commands of the node you open (click it, or focus it and press Enter or Space): every other tool call it made, in order, one line each with the tool's name and what it was pointed at (the shell command, the file path, the search pattern). A command belongs to the skill last triggered where it ran (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. A node with no recorded commands says so, as does a sub-agent whose inner work the log does not hold.
 
 A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the diagram that could be read; a stage that never reported a result in a run that is over is shown as failed. Close the panel (the button, Esc or a click outside it) to return to the board where you left it. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly.
 

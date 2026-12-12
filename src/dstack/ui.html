@@ -163,6 +163,20 @@
   #run-body { padding: 16px 18px 18px; overflow: auto; }
   #run-body p { margin: 0; }
   #diagram { display: block; }
+  #diagram .node { cursor: pointer; outline: none; }
+  #diagram .node:hover rect, #diagram .node:focus-visible rect { stroke-width: 2.5; }
+  #diagram .node.open rect { stroke-width: 2.5; fill: var(--bg); }
+  /* The commands of the node that was opened, under the diagram. */
+  #node-commands { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+  #node-commands h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  #node-commands h3 .count { margin-left: 8px; font-weight: 400; color: var(--muted); }
+  #node-commands ol { margin: 0; padding-left: 2.6em; font-size: 12.5px; color: var(--muted); }
+  #node-commands li { padding: 1px 0; }
+  #node-commands code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
   /* The diagram's colours are the page's: one per status, from the variables above. */
   #diagram .stage-box { fill: var(--bg); stroke: var(--border); }
   #diagram .stage-name {
@@ -476,7 +490,14 @@
     return placed;
   }
 
-  function drawDiagram(run) {
+  // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
+  // What a node is, in words: its kind and label, and its status when asked for.
+  function caption(node, withStatus) {
+    var text = (KINDS[node.kind] || node.kind) + ": " + node.label;
+    return withStatus ? text + " (" + (STAGE_STATUS[node.status] || node.status) + ")" : text;
+  }
+
+  function drawDiagram(run, onOpen) {
     var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
     var columns = stages.map(function (stage) {
       var own = nodes.filter(function (node) { return node.stage === stage.name; });
@@ -487,7 +508,7 @@
     var height = STAGE_HEAD + rows * ROW_H + PAD;
     var drawing = svg("svg", {
       id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
-      role: "img", "aria-label": "Flow diagram of the run"
+      role: "group", "aria-label": "Flow diagram of the run"
     });
     var defs = svg("defs");
     var head = svg("marker", {
@@ -522,8 +543,18 @@
         var kind = KINDS[node.kind] || node.kind;
         var shown = STAGE_STATUS[node.status] || node.status;
         at[node.id] = { x: x, y: y };
-        var group = svg("g", { "class": "node " + node.kind + " s-" + node.status });
-        group.appendChild(svg("title", {}, kind + ": " + node.label + " (" + shown + ")"));
+        var group = svg("g", {
+          "class": "node " + node.kind + " s-" + node.status,
+          tabindex: 0, role: "button", "aria-pressed": "false",
+          "aria-label": caption(node, true) + ", show its commands"
+        });
+        group.addEventListener("click", function () { onOpen(node, group); });
+        group.addEventListener("keydown", function (event) {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          onOpen(node, group);
+        });
+        group.appendChild(svg("title", {}, caption(node, true)));
         group.appendChild(svg("rect", {
           x: x, y: y, width: boxWidth, height: NODE_H, rx: node.kind === "skill" ? NODE_H / 2 : 5
         }));
@@ -550,6 +581,23 @@
     return drawing;
   }
 
+  // The commands one node ran, in order: each is one line the server already wrote.
+  // Fills `title`, the only part announced to a screen reader, with the node's caption
+  // and how many commands there are, and returns what goes under it.
+  function listCommands(node, title) {
+    var commands = Array.isArray(node.commands) ? node.commands : [];
+    title.replaceChildren(caption(node, false), element("span", "count",
+      !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
+    if (!commands.length) {
+      return element("p", "muted", "No commands were recorded for this node.");
+    }
+    var list = element("ol");
+    commands.forEach(function (command) {
+      list.appendChild(element("li")).appendChild(element("code", "", command));
+    });
+    return list;
+  }
+
   function showRun(run, name) {
     runTitle.textContent = name || run.repo + " #" + run.issue;
     var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
@@ -569,7 +617,24 @@
     if (!isNaN(started)) {
       runMeta.appendChild(element("span", "", "started " + started.toLocaleString()));
     }
-    runBody.replaceChildren(drawDiagram(run));
+    var commands = element("section");
+    commands.id = "node-commands";
+    var title = element("h3");
+    title.setAttribute("aria-live", "polite");
+    commands.append(title, element("p", "muted", "Open a node to see the commands it ran."));
+    var opened = null;
+    var diagram = drawDiagram(run, function (node, box) {
+      if (opened) {
+        opened.classList.remove("open");
+        opened.setAttribute("aria-pressed", "false");
+      }
+      opened = box;
+      box.classList.add("open");
+      box.setAttribute("aria-pressed", "true");
+      title.nextSibling.replaceWith(listCommands(node, title));
+      commands.scrollIntoView({ block: "nearest" });
+    });
+    runBody.replaceChildren(diagram, commands);
   }
 
   function say(text) {
