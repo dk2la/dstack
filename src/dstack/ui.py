@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +24,29 @@ class _QuietServer(ThreadingHTTPServer):
         pass  # a browser dropping a connection must not print into the watcher's output
 
 
+def _answers_on_localhost(port: int) -> bool:
+    """Whether something already listens where `localhost:port` leads.
+
+    Binding alone misses a program on the wildcard or the IPv6 loopback address,
+    and the browser would then open that program's page instead of ours.
+    """
+    try:
+        found = socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)
+    except (OSError, OverflowError):
+        found = []
+    targets = {(family, address[:2]) for family, _, _, _, address in found}
+    targets.add((socket.AF_INET, (LOOPBACK, port)))
+    for family, address in targets:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                probe.connect(address)
+        except (OSError, OverflowError):
+            continue
+        return True
+    return False
+
+
 class UiServer:
     """Serves the page and its JSON. Binds on creation; answers after `start()`."""
 
@@ -33,6 +57,8 @@ class UiServer:
             "refreshed_at": None,
             "columns": {column: [] for column in COLUMNS},
         }
+        if port and _answers_on_localhost(port):
+            raise PortTaken(f"port {port} is already in use by another program")
         try:
             self._http = _QuietServer((LOOPBACK, port), self._handler())
         except (OSError, OverflowError) as error:

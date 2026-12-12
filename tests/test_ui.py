@@ -97,6 +97,21 @@ def test_a_taken_port_is_reported_by_number(server: UiServer):
         UiServer([DEMO], port=port)
 
 
+@pytest.mark.parametrize("family, host", [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::1")])
+def test_a_port_taken_on_another_local_address_is_reported(family: int, host: str):
+    try:
+        other = socket.socket(family)
+        other.bind((host, 0))
+    except OSError:
+        pytest.skip(f"cannot listen on {host} here")
+    with other:
+        other.listen()
+        port = other.getsockname()[1]
+
+        with pytest.raises(PortTaken, match=str(port)):
+            UiServer([DEMO], port=port)
+
+
 def test_a_closed_server_no_longer_answers():
     server = UiServer([DEMO], port=0)
     server.start()

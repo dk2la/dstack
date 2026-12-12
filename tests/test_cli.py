@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from dstack.cli import add_repo_command, run_watch, status_report
+from dstack.cli import add_repo_command, parse_args, run_watch, status_report
 from dstack.config import Config, load_config
 
 from .fakes import FakeGitHub, FakeNotifier, FakeWorkspace, make_issue
@@ -209,16 +209,12 @@ def is_listening(url: str) -> bool:
 
 
 def test_watch_parses_ui_and_port():
-    from dstack.cli import parse_args
-
     assert parse_args(["watch"]).ui_port is None
     assert parse_args(["watch", "--ui"]).ui_port == 4747
     assert parse_args(["watch", "--once", "--ui", "--port", "5005"]).ui_port == 5005
 
 
 def test_port_without_ui_is_a_usage_error(capsys: pytest.CaptureFixture[str]):
-    from dstack.cli import parse_args
-
     with pytest.raises(SystemExit) as exit_info:
         parse_args(["watch", "--port", "5005"])
 
@@ -301,16 +297,21 @@ def test_the_page_does_not_outlive_a_watcher_that_could_not_take_the_lock(tmp_pa
 
     notifier, watcher = FakeNotifier(), StubWatcher()
     opened: list[str] = []
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
 
     with watcher_lock(tmp_path / "watch.lock"):
         code = run_watch(
             Config(repos=[DEMO]), watcher, notifier, tmp_path,
-            ui_port=0, open_browser=opened.append,
+            ui_port=port, open_browser=opened.append,
         )  # fmt: skip
 
     assert code == 1
     assert watcher.runs == []
     assert opened == []
+    with socket.socket() as again:  # the page's port was given back
+        again.bind(("127.0.0.1", port))
 
 
 def test_watch_without_ui_starts_no_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
