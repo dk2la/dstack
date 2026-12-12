@@ -88,6 +88,29 @@ def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
     assert {"from": "implement", "to": "implement-1"} in run["arrows"]
 
 
+def test_a_run_lists_the_commands_of_each_node_in_order(page: Page):
+    run = page.run(page.log(DEMO, 7, "20261212-100000", "implement-review-fix"))
+
+    assert {node["id"]: node["commands"] for node in run["nodes"]} == {
+        "implement": ["Bash: git status"],
+        "implement-1": ["Read: /work/src/app.py"],
+        "implement-2": ["StructuredOutput"],
+        "implement-3": ["Bash: git diff develop"],
+        "implement-4": ["Bash: gh issue view 7"],
+        "review": [],
+        "review-1": ["Bash: git diff"],
+        "fix": ["Bash: uv run pytest"],
+    }
+
+
+def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
+    run = page.run(page.log(DEMO, 7, "20261212-100000", "failed-agent"))
+
+    agents = [node for node in run["nodes"] if node["kind"] == "agent"]
+    assert [node["commands"] for node in agents] == [[], []]
+    assert [arrow["from"] for arrow in run["arrows"]] == ["implement", "implement"]
+
+
 def test_a_runs_repo_issue_and_start_time_come_from_its_log_file(page: Page):
     run = page.run(page.log(OTHER, 31, "20261130-235901"))
 

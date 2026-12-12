@@ -11,7 +11,8 @@ from dstack.runlog import parse_log
 RECORDED = Path(__file__).parent / "fixtures" / "logs"
 
 # What the implement session of the recordings did: two skills, then two sub-agents
-# started from the second skill. Its shell commands and file reads are not nodes.
+# started from the second skill. Its shell commands and file reads are not nodes:
+# they are the commands of the node that was at work when they ran.
 IMPLEMENT_NODES = [
     ("implement", "session", "implement", "done"),
     ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
@@ -46,6 +47,11 @@ def nodes(diagram: dict[str, Any]) -> list[tuple[str, str, str, str]]:
 
 def arrows(diagram: dict[str, Any]) -> list[tuple[str, str]]:
     return [(arrow["from"], arrow["to"]) for arrow in diagram["arrows"]]
+
+
+def commands(diagram: dict[str, Any]) -> dict[str, list[str]]:
+    """The commands of every node that ran any."""
+    return {n["id"]: n["commands"] for n in diagram["nodes"] if n["commands"]}
 
 
 def root(stage: str, status: str) -> tuple[str, str, str, str]:
@@ -362,3 +368,142 @@ def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bo
     )
 
     assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)
+
+
+IMPLEMENT_COMMANDS = {
+    "implement": ["Bash: git status"],  # before any skill: the session's own
+    "implement-1": ["Read: /work/src/app.py"],
+    "implement-2": ["StructuredOutput"],  # the main session's, not the sub-agents' started since
+    "implement-3": ["Bash: git diff develop"],
+    "implement-4": ["Bash: gh issue view 7"],
+}
+
+COMMAND_CASES: list[tuple[str, bool, dict[str, list[str]]]] = [
+    ("implement-only", False, IMPLEMENT_COMMANDS),
+    (
+        "implement-review-fix",
+        False,
+        {**IMPLEMENT_COMMANDS, "review-1": ["Bash: git diff"], "fix": ["Bash: uv run pytest"]},
+    ),
+    ("needs-info", False, {"implement": ["Bash: gh issue view 7"]}),
+    # Inside a sub-agent, a command belongs to the sub-agent until it triggers a skill.
+    ("nested-agents", False, {"implement-3": ["Bash: grep -r parse docs"]}),
+    # The log records nothing inside these sub-agents: nodes with no commands.
+    ("failed-agent", False, {}),
+    ("interrupted", True, {"implement-2": ["Bash: ls"]}),
+    ("noisy", False, {**IMPLEMENT_COMMANDS, "review-1": ["Bash: git diff"]}),
+    ("empty", False, {}),
+]
+
+
+@pytest.mark.parametrize(
+    "name, live, expected",
+    COMMAND_CASES,
+    ids=[f"{name}-{'live' if live else 'ended'}" for name, live, _ in COMMAND_CASES],
+)
+def test_a_recorded_log_gives_every_nodes_commands(
+    name: str, live: bool, expected: dict[str, list[str]]
+):
+    assert commands(parse_log(recorded(name), live=live)) == expected
+
+
+def test_every_node_has_a_command_list_even_when_it_ran_nothing():
+    diagram = parse_log(recorded("failed-agent"))
+
+    assert [node["commands"] for node in diagram["nodes"]] == [[], [], [], [], []]
+
+
+def call(
+    call_id: str, tool: object, arguments: object, parent: str | None = None
+) -> dict[str, object]:
+    block = {"type": "tool_use", "id": call_id, "name": tool, "input": arguments}
+    return {
+        "type": "assistant",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {"content": [block]},
+    }
+
+
+def test_a_nodes_commands_are_in_the_order_they_ran():
+    diagram = parse_log(
+        events(
+            call("t1", "Skill", {"skill": "tdd"}),
+            call("t2", "Bash", {"command": "uv run pytest"}),
+            call("t3", "Edit", {"file_path": "src/app.py", "old_string": "a", "new_string": "b"}),
+            call("t4", "Bash", {"command": "uv run pytest"}),
+        )
+    )
+
+    assert commands(diagram) == {
+        "implement-1": ["Bash: uv run pytest", "Edit: src/app.py", "Bash: uv run pytest"]
+    }
+
+
+def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
+    diagram = parse_log(
+        events(
+            call("t1", "Skill", {"skill": "tdd"}),
+            call("t2", "Agent", {"description": "Explore"}),
+            call("t3", "Bash", {"command": "in the sub-agent"}, parent="t2"),
+            call("t4", "Bash", {"command": "in the main session"}),
+            call("t5", "Skill", {"skill": "research"}, parent="t2"),
+            call("t6", "Bash", {"command": "in the sub-agent's skill"}, parent="t2"),
+            call("t7", "Skill", {"skill": "code-review"}),
+            call("t8", "Bash", {"command": "after the second skill"}),
+            call("t9", "Bash", {"command": "in a sub-agent never seen"}, parent="lost"),
+        )
+    )
+
+    assert commands(diagram) == {
+        "implement": ["Bash: in a sub-agent never seen"],
+        "implement-1": ["Bash: in the main session"],
+        "implement-2": ["Bash: in the sub-agent"],
+        "implement-3": ["Bash: in the sub-agent's skill"],
+        "implement-4": ["Bash: after the second skill"],
+    }
+
+
+@pytest.mark.parametrize(
+    "tool, arguments, line",
+    [
+        ("Bash", {"command": "git status", "description": "Show status"}, "Bash: git status"),
+        ("Read", {"file_path": "/work/a.py", "limit": 20}, "Read: /work/a.py"),
+        ("Write", {"file_path": "/work/a.py", "content": "x = 1"}, "Write: /work/a.py"),
+        ("NotebookEdit", {"notebook_path": "/work/a.ipynb"}, "NotebookEdit: /work/a.ipynb"),
+        ("Grep", {"pattern": "def parse", "path": "src"}, "Grep: def parse"),
+        ("Glob", {"pattern": "**/*.py"}, "Glob: **/*.py"),
+        ("WebSearch", {"query": "stream json"}, "WebSearch: stream json"),
+        ("WebFetch", {"url": "https://example.com", "prompt": "Sum"}, "WebFetch: https://example.com"),
+        # A command of several lines is still one line.
+        ("Bash", {"command": "cd /work &&\n  uv run\tpytest"}, "Bash: cd /work && uv run pytest"),
+        ("Bash", {"command": "echo " + "x" * 500}, "Bash: echo " + "x" * 154 + "…"),
+        # Nothing worth a summary: the tool's name alone.
+        ("StructuredOutput", {"status": "done"}, "StructuredOutput"),
+        ("Bash", {"command": "   "}, "Bash"),
+        ("Bash", {"command": 7}, "Bash"),
+        ("Bash", "not arguments", "Bash"),
+        ("Bash", None, "Bash"),
+    ],
+)
+def test_a_command_is_the_tools_name_and_one_line_about_its_input(
+    tool: str, arguments: object, line: str
+):
+    assert commands(parse_log(events(call("t1", tool, arguments)))) == {"implement": [line]}
+
+
+def test_a_call_that_names_no_tool_is_not_a_command():
+    diagram = parse_log(
+        events(call("t1", None, {"command": "ls"}), call("t2", ["Bash"], {}), call("t3", " ", {}))
+    )
+
+    assert commands(diagram) == {}
+
+
+def test_a_log_cut_anywhere_only_ever_loses_the_last_commands():
+    whole = recorded("implement-review-fix")
+    full = commands(parse_log(whole, live=True))
+
+    for end in range(0, len(whole), 97):
+        for node, ran in commands(parse_log(whole[:end], live=True)).items():
+            assert ran == full[node][: len(ran)]
