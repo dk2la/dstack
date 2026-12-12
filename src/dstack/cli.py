@@ -17,7 +17,7 @@ from dstack import config as cfg
 from dstack.agent import Agent
 from dstack.board import Board
 from dstack.config import Config, ConfigError
-from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue, IssueReader
+from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, GitHubReader, Issue
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
 from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
@@ -107,7 +107,7 @@ def add_repo_command(
         return 1
 
 
-def status_report(config: Config, github: IssueReader) -> str:
+def status_report(config: Config, github: GitHubReader) -> str:
     if not config.repos:
         return "No repos registered. Add one with: dstack add owner/repo"
     lines: list[str] = []
@@ -121,7 +121,7 @@ def status_report(config: Config, github: IssueReader) -> str:
     return "\n".join(lines).rstrip()
 
 
-def _repo_status(repo: str, allowlist: Sequence[str], github: IssueReader) -> list[str]:
+def _repo_status(repo: str, allowlist: Sequence[str], github: GitHubReader) -> list[str]:
     queue = oldest_first(github.list_issues(repo, READY))
     running = github.list_issues(repo, IN_PROGRESS)
     results = [

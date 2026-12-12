@@ -38,7 +38,7 @@ class FakePr:
         return f"https://github.com/{self.repo}/pull/{self.number}"
 
     def record(self) -> PullRequest:
-        return PullRequest(self.number, self.url, self.body, self.title, self.created_at)
+        return PullRequest(self.number, self.url, self.body, self.title, self.created_at, self.head)
 
 
 class FakeGitHub:
@@ -104,6 +104,12 @@ class FakeGitHub:
             if (pr.repo, pr.head, pr.base, pr.state) == (repo, head, base, "open"):
                 return pr.record()
         return None
+
+    def list_prs(self, repo: str, base: str) -> list[PullRequest]:
+        self._check("list_prs", repo)
+        return [
+            pr.record() for pr in self.prs if (pr.repo, pr.base, pr.state) == (repo, base, "open")
+        ]
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
         self._check("create_pr")

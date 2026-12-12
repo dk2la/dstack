@@ -25,6 +25,12 @@ def branch_name(number: int, title: str) -> str:
     return f"{ISSUE_BRANCH_PREFIX}{number}-{slug}" if slug else f"{ISSUE_BRANCH_PREFIX}{number}"
 
 
+def branch_issue(branch: str) -> int | None:
+    """The issue a branch named by `branch_name` belongs to, whatever its title was then."""
+    match = re.fullmatch(rf"{ISSUE_BRANCH_PREFIX}(\d+)(-.*)?", branch)
+    return int(match.group(1)) if match else None
+
+
 def _gh_clone(repo: str, target: Path) -> None:
     done = subprocess.run(
         ["gh", "repo", "clone", repo, str(target)], capture_output=True, text=True

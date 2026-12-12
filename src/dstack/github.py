@@ -54,6 +54,7 @@ class PullRequest:
     body: str = ""
     title: str = ""
     created_at: str = ""
+    head: str = ""  # the branch it comes from
 
 
 def closed_issues(body: str) -> set[int]:
@@ -95,12 +96,27 @@ def wait_for_ci(
         sleep(poll_seconds)
 
 
-class IssueReader(Protocol):
+class GitHubReader(Protocol):
     """The read-only part of GitHub that `dstack status` and the board need."""
 
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
     def get_issue(self, repo: str, number: int) -> Issue | None: ...
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None: ...
+    def list_prs(self, repo: str, base: str) -> list[PullRequest]: ...
+
+
+_PR_FIELDS = "number,url,body,title,createdAt,headRefName"
+
+
+def _pr_record(found: dict[str, Any]) -> PullRequest:
+    return PullRequest(
+        number=found["number"],
+        url=found["url"],
+        body=found["body"] or "",
+        title=found["title"] or "",
+        created_at=found["createdAt"] or "",
+        head=found["headRefName"] or "",
+    )
 
 
 class GitHub:
@@ -193,18 +209,18 @@ class GitHub:
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None:
         out = self._gh(
             "pr", "list", "-R", repo, "--head", head, "--base", base,
-            "--state", "open", "--limit", "1", "--json", "number,url,body,title,createdAt",
+            "--state", "open", "--limit", "1", "--json", _PR_FIELDS,
         )  # fmt: skip
         found = json.loads(out)
-        if not found:
-            return None
-        return PullRequest(
-            number=found[0]["number"],
-            url=found[0]["url"],
-            body=found[0]["body"] or "",
-            title=found[0]["title"] or "",
-            created_at=found[0]["createdAt"] or "",
-        )
+        return _pr_record(found[0]) if found else None
+
+    def list_prs(self, repo: str, base: str) -> list[PullRequest]:
+        """Every open pull request into `base`, in one call."""
+        out = self._gh(
+            "pr", "list", "-R", repo, "--base", base,
+            "--state", "open", "--limit", "1000", "--json", _PR_FIELDS,
+        )  # fmt: skip
+        return [_pr_record(found) for found in json.loads(out)]
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
         out = self._gh(
@@ -213,7 +229,7 @@ class GitHub:
         )  # fmt: skip
         url = out.strip().splitlines()[-1]
         # `gh pr create` prints only the URL, so the creation time is left empty here.
-        return PullRequest(int(url.rstrip("/").rsplit("/", 1)[-1]), url, body, title)
+        return PullRequest(int(url.rstrip("/").rsplit("/", 1)[-1]), url, body, title, head=head)
 
     def edit_pr_body(self, repo: str, number: int, body: str) -> None:
         self._gh("pr", "edit", str(number), "-R", repo, "--body-file", "-", stdin=body)

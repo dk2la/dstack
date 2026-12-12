@@ -12,16 +12,7 @@ from typing import Any, Literal, Protocol
 
 from dstack.agent import AgentRun
 from dstack.config import Config
-from dstack.github import (
-    DONE,
-    FAILED,
-    IN_PROGRESS,
-    NEEDS_INFO,
-    CiResult,
-    Issue,
-    PullRequest,
-    closed_issues,
-)
+from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.workspace import branch_name
 
 IMPLEMENT_SCHEMA: dict[str, Any] = {
@@ -110,7 +101,7 @@ class _Failed(Exception):
 
 def release_body(existing: str, issue: Issue) -> str:
     """The release pull request's body with `issue` in its list of included issues."""
-    if issue.number in closed_issues(existing):
+    if re.search(rf"Closes #{issue.number}\b", existing):
         return existing
     base = existing.rstrip() if existing.strip() else RELEASE_HEADER.rstrip()
     return f"{base}\n- Closes #{issue.number}: {issue.title}"

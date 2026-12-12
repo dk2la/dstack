@@ -371,6 +371,45 @@ def test_a_pull_request_card_carries_its_title_and_links_to_the_pull_request(pag
     assert second["note"] == "left open by the failed run of #2"
 
 
+def test_failed_runs_prs_opened_at_the_same_moment_are_ordered_by_number(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-failed",)))
+    page.github.add(OTHER, make_issue(2, labels=("agent-failed",)))
+    page.open_release(OTHER, closes=0, created_at="2026-01-01T00:00:00Z").state = "closed"
+    second = page.open_issue_pr(DEMO, 1)
+    first = page.open_issue_pr(OTHER, 2)
+    first.number, second.number = 200, 201
+
+    assert cards(page.column("needs_you")) == [(OTHER, 200), (DEMO, 201)]
+
+
+def test_a_retitled_issue_keeps_the_pull_request_of_its_branch(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-in-progress",)))
+    page.github.add(DEMO, make_issue(12, labels=("agent-in-progress",)))
+    failed, working = page.open_issue_pr(DEMO, 1), page.open_issue_pr(DEMO, 2)
+    for number in (1, 2):
+        issue = page.github.issues[(DEMO, number)]
+        page.github.add(DEMO, replace(issue, title="Export as spreadsheet"))
+
+    board = page.refreshed()
+
+    assert cards(board["columns"]["needs_you"]) == [(DEMO, failed.number)]
+    links = {card["number"]: card["pr_url"] for card in board["columns"]["working"]}
+    assert links == {2: working.url, 12: None}
+
+
+def test_an_issue_waiting_again_after_a_failed_run_links_to_its_pull_request(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("needs-info",)))
+    page.github.add(DEMO, make_issue(2, labels=("ready-for-agent",)))
+    asked, queued = page.open_issue_pr(DEMO, 1), page.open_issue_pr(DEMO, 2)
+
+    board = page.refreshed()
+
+    [question] = board["columns"]["needs_you"]
+    assert (question["kind"], question["number"], question["pr_url"]) == ("issue", 1, asked.url)
+    assert board["columns"]["queued"][0]["pr_url"] == queued.url
+
+
 def test_a_needs_info_card_is_an_issue_card_without_a_pull_request(page: Page):
     page.github.add(DEMO, make_issue(1, "Which format?", labels=("needs-info",)))
 

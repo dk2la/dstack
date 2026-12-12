@@ -43,7 +43,7 @@ The page is a board with four columns across every watched repo:
   3. open `needs-info` issues.
 - **Done**: every open `agent-done` issue. It leaves the column when its release is merged and the issue closes.
 
-Each card shows its repo and title and links to GitHub: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a working issue to its open pull request, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+Each card shows its repo and title and links to GitHub: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 
