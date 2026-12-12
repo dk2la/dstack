@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -18,8 +19,8 @@ from dstack.config import Config, ConfigError
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
-from dstack.ui import DEFAULT_PORT, PortTaken, UiServer
-from dstack.watcher import AlreadyRunning, Watcher, blockers, is_resolved, watcher_lock
+from dstack.ui import DEFAULT_PORT, PortUnavailable, UiServer
+from dstack.watcher import AlreadyRunning, Reporter, Watcher, blockers, is_resolved, watcher_lock
 from dstack.workspace import Workspace, WorkspaceError
 
 RECENT_RESULTS = 5
@@ -153,18 +154,21 @@ def _repo_status(repo: str, allowed: set[str], github: StatusGitHub) -> list[str
     return lines
 
 
-class Runnable(Protocol):
+class PollLoop(Protocol):
     def run(self, once: bool = False) -> None: ...
 
 
-class Lines(Protocol):
-    def line(self, text: str) -> None: ...
+def _open_quietly(open_browser: Callable[[str], Any], url: str) -> None:
+    try:
+        open_browser(url)
+    except Exception:  # noqa: BLE001 - the address is printed; the page is optional
+        pass
 
 
 def run_watch(
     config: Config,
-    watcher: Runnable,
-    notifier: Lines,
+    watcher: PollLoop,
+    notifier: Reporter,
     home: Path,
     *,
     once: bool = False,
@@ -177,7 +181,7 @@ def run_watch(
         # Bound before the lock and before any polling: no watcher without its page.
         try:
             server = UiServer(config.repos, ui_port)
-        except PortTaken as error:
+        except PortUnavailable as error:
             notifier.line(f"error: {error}. Choose another one with --port N.")
             return 1
     try:
@@ -187,10 +191,13 @@ def run_watch(
             if server is not None:
                 server.start()
                 notifier.line(f"page: {server.url}")
-                try:
-                    open_browser(server.url)
-                except Exception:  # noqa: BLE001 - the address is printed; the page is optional
-                    pass
+                # On its own thread: a browser that blocks must not hold up polling.
+                threading.Thread(
+                    target=_open_quietly,
+                    args=(open_browser, server.url),
+                    name="dstack-open-browser",
+                    daemon=True,
+                ).start()
             watcher.run(once=once)
     except AlreadyRunning as error:
         notifier.line(f"error: {error}")

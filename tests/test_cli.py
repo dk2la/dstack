@@ -1,5 +1,6 @@
 import json
 import socket
+import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -9,6 +10,8 @@ import pytest
 
 from dstack.cli import add_repo_command, parse_args, run_watch, status_report
 from dstack.config import Config, load_config
+
+from dstack.watcher import watcher_lock
 
 from .fakes import FakeGitHub, FakeNotifier, FakeWorkspace, make_issue
 
@@ -226,9 +229,15 @@ def test_port_without_ui_is_a_usage_error(capsys: pytest.CaptureFixture[str]):
 def test_watch_with_ui_serves_the_page_while_the_watcher_runs(tmp_path: Path, once: bool):
     notifier = FakeNotifier()
     opened: list[str] = []
-    watcher = StubWatcher(
-        during=lambda: json.loads(urllib.request.urlopen(page_url(notifier) + "api/board").read())
-    )
+
+    def read_board() -> Any:
+        deadline = time.monotonic() + 5
+        while not opened and time.monotonic() < deadline:  # the browser opens on its own thread
+            time.sleep(0.01)
+        with urllib.request.urlopen(page_url(notifier) + "api/board", timeout=5) as response:
+            return json.loads(response.read())
+
+    watcher = StubWatcher(during=read_board)
 
     code = run_watch(
         Config(repos=[DEMO]), watcher, notifier, tmp_path,
@@ -293,8 +302,6 @@ def test_a_taken_port_stops_the_command_before_the_watcher_starts(tmp_path: Path
 
 
 def test_the_page_does_not_outlive_a_watcher_that_could_not_take_the_lock(tmp_path: Path):
-    from dstack.watcher import watcher_lock
-
     notifier, watcher = FakeNotifier(), StubWatcher()
     opened: list[str] = []
     with socket.socket() as free:

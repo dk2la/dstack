@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import threading
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,13 +16,31 @@ LOOPBACK = "127.0.0.1"
 COLUMNS = ("queued", "working", "needs_you", "done")
 
 
-class PortTaken(Exception):
-    """The page's port could not be bound."""
+LOCAL_NAMES = frozenset({"localhost", LOOPBACK})
+
+
+class PortUnavailable(Exception):
+    """The page's port could not be bound: taken, not permitted or out of range."""
 
 
 class _QuietServer(ThreadingHTTPServer):
     def handle_error(self, request: Any, client_address: Any) -> None:
-        pass  # a browser dropping a connection must not print into the watcher's output
+        # A browser dropping a connection must not print into the watcher's output;
+        # anything else is a bug in the handler and is reported as usual.
+        if not isinstance(sys.exception(), (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+def _is_local_name(host: str | None) -> bool:
+    """Whether a request's Host header names this machine.
+
+    A web page elsewhere can point its own domain at 127.0.0.1 and read the answers;
+    its requests carry that domain here, so they are refused.
+    """
+    name = (host or "").strip()
+    if ":" in name:
+        name = name.rsplit(":", 1)[0]
+    return name.lower() in LOCAL_NAMES
 
 
 def _answers_on_localhost(port: int) -> bool:
@@ -58,11 +77,11 @@ class UiServer:
             "columns": {column: [] for column in COLUMNS},
         }
         if port and _answers_on_localhost(port):
-            raise PortTaken(f"port {port} is already in use by another program")
+            raise PortUnavailable(f"port {port} is already in use by another program")
         try:
             self._http = _QuietServer((LOOPBACK, port), self._handler())
         except (OSError, OverflowError) as error:
-            raise PortTaken(f"port {port} cannot be used for the page: {error}") from error
+            raise PortUnavailable(f"port {port} cannot be used for the page: {error}") from error
         self._thread: threading.Thread | None = None
 
     @property
@@ -93,12 +112,19 @@ class UiServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - the name http.server looks up
                 route = self.path.split("?", 1)[0]
-                if route == "/":
+                if not _is_local_name(self.headers.get("Host")):
+                    self.send_error(403)
+                elif route == "/":
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
                     self._send("application/json", json.dumps(ui._board).encode())
                 else:
                     self.send_error(404)
+
+            def _not_found(self) -> None:
+                self.send_error(404)
+
+            do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_found  # noqa: N815
 
             def _send(self, content_type: str, body: bytes) -> None:
                 self.send_response(200)
