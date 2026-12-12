@@ -9,11 +9,16 @@ import threading
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import unquote
+
+from dstack.runs import read_run
 
 DEFAULT_PORT = 4747
 LOOPBACK = "127.0.0.1"
 LOCAL_NAMES = frozenset({"localhost", LOOPBACK})
+RUN_ROUTE = "/api/runs/"  # followed by a run id
 
 
 class BoardSource(Protocol):
@@ -71,11 +76,15 @@ class UiServer:
     """Serves the page and its JSON. Binds on creation; answers after `start()`.
 
     It only ever hands out the board's latest snapshot and asks GitHub nothing itself.
+    Run diagrams are read from the logs in `runs_dir`; without one, no run is found.
     """
 
-    def __init__(self, board: BoardSource, port: int = DEFAULT_PORT) -> None:
+    def __init__(
+        self, board: BoardSource, port: int = DEFAULT_PORT, runs_dir: Path | None = None
+    ) -> None:
         self._page = resources.files("dstack").joinpath("ui.html").read_bytes()
         self._board = board
+        self._runs_dir = runs_dir
         if port and _answers_on_localhost(port):
             raise PortUnavailable(f"port {port} is already in use by another program")
         try:
@@ -106,6 +115,15 @@ class UiServer:
             self._thread = None
         self._http.server_close()
 
+    def _run(self, run_id: str) -> dict[str, Any] | None:
+        """A run and its diagram, or None when the id names no run."""
+        if self._runs_dir is None:
+            return None
+        # A run is live while the board shows it as the run of an issue being worked.
+        columns = self._board.snapshot().get("columns") or {}
+        live = any(card.get("run_id") == run_id for card in columns.get("working", ()))
+        return read_run(self._runs_dir, run_id, live=live)
+
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         ui = self
 
@@ -117,7 +135,13 @@ class UiServer:
                 elif route == "/":
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
-                    self._send("application/json", json.dumps(ui._board.snapshot()).encode())
+                    self._send_json(ui._board.snapshot())
+                elif route.startswith(RUN_ROUTE):
+                    run = ui._run(unquote(route[len(RUN_ROUTE) :]))
+                    if run is None:
+                        self.send_error(404)
+                    else:
+                        self._send_json(run)
                 else:
                     self.send_error(404)
 
@@ -125,6 +149,9 @@ class UiServer:
                 self.send_error(404)
 
             do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_found  # noqa: N815
+
+            def _send_json(self, content: Any) -> None:
+                self._send("application/json", json.dumps(content).encode())
 
             def _send(self, content_type: str, body: bytes) -> None:
                 self.send_response(200)

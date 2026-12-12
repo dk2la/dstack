@@ -115,6 +115,79 @@
   .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
   .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
   .card .pr { display: inline-block; margin-top: 3px; font-size: 13px; color: var(--muted); }
+  .card { cursor: pointer; }
+  .card:hover { border-color: var(--muted); }
+  .card .open-run {
+    display: block;
+    margin-top: 5px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 13px;
+    color: var(--muted);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .card .open-run:hover, .card .open-run:focus-visible { color: var(--text); }
+  #run {
+    width: min(986px, 96vw); /* the three stages side by side, and the padding around them */
+    max-height: 92vh;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  #run::backdrop { background: rgba(10, 12, 15, 0.55); }
+  #run-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 14px 18px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  #run-head .about { flex: 1; min-width: 0; }
+  #run-title { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  #run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 13px; }
+  #run-meta .outcome { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  #run-close {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  #run-body { padding: 16px 18px 18px; overflow: auto; }
+  #run-body p { margin: 0; }
+  #diagram { display: block; }
+  /* The diagram's colours are the page's: one per status, from the variables above. */
+  #diagram .stage-box { fill: var(--bg); stroke: var(--border); }
+  #diagram .stage-name {
+    fill: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  #diagram .stage-status { font-size: 12px; }
+  #diagram .node rect { fill: var(--surface); stroke-width: 1.5; }
+  #diagram .node .kind { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; }
+  #diagram .node .label { fill: var(--text); font-size: 12.5px; }
+  #diagram .node.session .label { font-weight: 600; }
+  #diagram .arrow { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+  #diagram #arrowhead path { fill: var(--muted); }
+  #diagram .s-running { --status: var(--status-working); }
+  #diagram .s-done { --status: var(--status-done); }
+  #diagram .s-failed { --status: var(--status-failed); }
+  #diagram .s-pending, #diagram .s-skipped { --status: var(--muted); }
+  #diagram .node rect { stroke: var(--status); }
+  #diagram .node .kind, #diagram .stage-status { fill: var(--status); }
+  #diagram .node circle { fill: var(--status); }
+  #diagram .node.s-pending rect, #diagram .node.s-skipped rect { stroke-dasharray: 4 3; }
+  #diagram .node.s-pending .label, #diagram .node.s-skipped .label { fill: var(--muted); }
   footer { padding: 0 24px 24px; }
   #legend { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; }
   #legend li { display: flex; align-items: center; gap: 7px; }
@@ -164,6 +237,16 @@
     <li><span class="dot failed"></span>Failed</li>
   </ul>
 </footer>
+<dialog id="run" aria-labelledby="run-title">
+  <div id="run-head">
+    <div class="about">
+      <h3 id="run-title"></h3>
+      <div id="run-meta" class="muted"></div>
+    </div>
+    <button id="run-close" type="button">Close</button>
+  </div>
+  <div id="run-body"></div>
+</dialog>
 <script>
   "use strict";
   var POLL_MS = 5000;
@@ -267,6 +350,13 @@
     if (card.note) item.appendChild(element("div", "note", card.note));
     // A pull request's card already links to it; an issue's card adds the link.
     if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));
+    // The whole card opens its run; the button is the same thing for the keyboard.
+    var open = element("button", "open-run", "Run diagram");
+    open.type = "button";
+    item.appendChild(open);
+    item.addEventListener("click", function (event) {
+      if (!event.target.closest("a")) openRun(card.run_id, cardName(card));
+    });
     return item;
   }
 
@@ -304,6 +394,243 @@
       column.querySelector(".count").textContent = cards.length ? cards.length : "";
     });
   }
+
+  // ---- The run panel: one run's flow diagram, opened from a card. ----
+  // It is a modal dialog laid over the board, so closing it leaves the board
+  // exactly where it was. The address remembers the open run as #run=<id>.
+
+  // The SVG namespace, taken from the browser so the page spells out no address.
+  var SVG = new DOMParser().parseFromString("<svg></svg>", "text/html").body.firstChild.namespaceURI;
+  var RUN_HASH = "#run=";
+  var STAGE_W = 300, STAGE_GAP = 24, STAGE_HEAD = 58;
+  var NODE_H = 40, ROW_H = 52, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
+  var OUTCOMES = {
+    done: ["done", "Done"],
+    failed: ["failed", "Failed"],
+    "needs-info": ["needs-you", "Needs info"],
+    running: ["working", "Running"],
+    unknown: ["queued", "Outcome unknown"]
+  };
+  var STAGE_STATUS = {
+    pending: "not started",
+    running: "running",
+    done: "done",
+    failed: "failed",
+    skipped: "skipped"
+  };
+  var KINDS = { session: "session", skill: "skill", agent: "sub-agent" };
+  var panel = document.getElementById("run");
+  var runTitle = document.getElementById("run-title");
+  var runMeta = document.getElementById("run-meta");
+  var runBody = document.getElementById("run-body");
+  var asked = 0; // counts requests, so a slow answer for a closed panel is dropped
+
+  function cardName(card) {
+    var kind = card.kind === "pull_request" ? " PR #" : " #";
+    return card.repo + kind + card.number + " · " + card.title;
+  }
+
+  function duration(seconds) {
+    if (seconds < 60) return seconds + " s";
+    var minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + " min " + (seconds % 60) + " s";
+    return Math.floor(minutes / 60) + " h " + (minutes % 60) + " min";
+  }
+
+  function svg(tag, attributes, text) {
+    var node = document.createElementNS(SVG, tag);
+    Object.keys(attributes || {}).forEach(function (name) {
+      node.setAttribute(name, attributes[name]);
+    });
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function clip(text, width, charWidth) {
+    var fits = Math.max(4, Math.floor(width / charWidth));
+    return text.length > fits ? text.slice(0, fits - 1) + "…" : text;
+  }
+
+  // Where every node of a stage goes: one row each, in the order the work was
+  // triggered, indented one step under the node that triggered it.
+  function placeStage(stage, nodes, arrows) {
+    var children = {}, byId = {}, seen = {}, placed = [];
+    nodes.forEach(function (node) { byId[node.id] = node; });
+    arrows.forEach(function (arrow) {
+      if (byId[arrow.from] && byId[arrow.to]) {
+        (children[arrow.from] = children[arrow.from] || []).push(arrow.to);
+      }
+    });
+    function place(id, depth) {
+      if (seen[id]) return;
+      seen[id] = true;
+      placed.push({ node: byId[id], depth: depth });
+      (children[id] || []).forEach(function (child) { place(child, depth + 1); });
+    }
+    if (byId[stage.root]) place(stage.root, 0);
+    // A node nothing points at still gets its row.
+    nodes.forEach(function (node) { place(node.id, 1); });
+    return placed;
+  }
+
+  function drawDiagram(run) {
+    var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
+    var columns = stages.map(function (stage) {
+      var own = nodes.filter(function (node) { return node.stage === stage.name; });
+      return placeStage(stage, own, arrows);
+    });
+    var rows = Math.max.apply(null, [1].concat(columns.map(function (c) { return c.length; })));
+    var width = stages.length * STAGE_W + Math.max(0, stages.length - 1) * STAGE_GAP;
+    var height = STAGE_HEAD + rows * ROW_H + PAD;
+    var drawing = svg("svg", {
+      id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
+      role: "img", "aria-label": "Flow diagram of the run"
+    });
+    var defs = svg("defs");
+    var head = svg("marker", {
+      id: "arrowhead", viewBox: "0 0 8 8", refX: 7, refY: 4,
+      markerWidth: 7, markerHeight: 7, orient: "auto"
+    });
+    head.appendChild(svg("path", { d: "M0 0 L8 4 L0 8 Z" }));
+    defs.appendChild(head);
+    drawing.appendChild(defs);
+
+    var at = {}; // node id -> where it was drawn
+    var boxes = []; // drawn last, over the arrows
+    stages.forEach(function (stage, index) {
+      var left = index * (STAGE_W + STAGE_GAP);
+      var column = svg("g", { "class": "stage s-" + stage.status });
+      column.appendChild(svg("rect", {
+        "class": "stage-box", x: left + 0.5, y: 0.5, width: STAGE_W - 1, height: height - 1, rx: 8
+      }));
+      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.name));
+      var status = STAGE_STATUS[stage.status] || stage.status;
+      if (typeof stage.duration_ms === "number") {
+        status += " · " + duration(Math.round(stage.duration_ms / 1000));
+      }
+      column.appendChild(svg("text", { "class": "stage-status", x: left + PAD, y: 42 }, status));
+      drawing.appendChild(column);
+
+      columns[index].forEach(function (entry, row) {
+        var node = entry.node;
+        var x = left + PAD + Math.min(entry.depth, MAX_INDENTS) * INDENT;
+        var y = STAGE_HEAD + row * ROW_H;
+        var boxWidth = left + STAGE_W - PAD - x;
+        var kind = KINDS[node.kind] || node.kind;
+        var shown = STAGE_STATUS[node.status] || node.status;
+        at[node.id] = { x: x, y: y };
+        var group = svg("g", { "class": "node " + node.kind + " s-" + node.status });
+        group.appendChild(svg("title", {}, kind + ": " + node.label + " (" + shown + ")"));
+        group.appendChild(svg("rect", {
+          x: x, y: y, width: boxWidth, height: NODE_H, rx: node.kind === "skill" ? NODE_H / 2 : 5
+        }));
+        group.appendChild(svg("circle", { cx: x + 14, cy: y + NODE_H / 2, r: 4 }));
+        group.appendChild(svg("text", { "class": "kind", x: x + 26, y: y + 15 }, kind + " · " + shown));
+        group.appendChild(svg("text", { "class": "label", x: x + 26, y: y + 31 },
+          clip(node.label, boxWidth - 36, 6.6)));
+        boxes.push(group);
+      });
+    });
+
+    // An arrow means "this triggered that": down from the caller, into the node it created.
+    arrows.forEach(function (arrow) {
+      var from = at[arrow.from], to = at[arrow.to];
+      if (!from || !to) return;
+      var down = Math.min(from.x + 10, to.x - 8);
+      var middle = to.y + NODE_H / 2;
+      drawing.appendChild(svg("path", {
+        "class": "arrow", "marker-end": "url(#arrowhead)",
+        d: "M" + down + " " + (from.y + NODE_H) + " V" + middle + " H" + (to.x - 1)
+      }));
+    });
+    boxes.forEach(function (box) { drawing.appendChild(box); });
+    return drawing;
+  }
+
+  function showRun(run, name) {
+    runTitle.textContent = name || run.repo + " #" + run.issue;
+    var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
+    var badge = element("span", "outcome");
+    badge.appendChild(element("span", "dot " + outcome[0]));
+    badge.appendChild(element("span", "", outcome[1]));
+    runMeta.replaceChildren(badge);
+    if (typeof run.duration_seconds === "number") {
+      runMeta.appendChild(element("span", "", "took " + duration(run.duration_seconds)));
+    }
+    var started = new Date(run.started_at);
+    if (!isNaN(started)) {
+      runMeta.appendChild(element("span", "", "started " + started.toLocaleString()));
+    }
+    runBody.replaceChildren(drawDiagram(run));
+  }
+
+  function say(text) {
+    runMeta.replaceChildren();
+    runBody.replaceChildren(element("p", "muted", text));
+  }
+
+  function setRunHash(runId) {
+    var address = location.pathname + location.search + (runId ? RUN_HASH + encodeURI(runId) : "");
+    try {
+      history.replaceState(null, "", address);
+    } catch (error) {
+      // the address just does not follow the panel
+    }
+  }
+
+  // Open the panel on a run. A card with no run opens it too, and says so.
+  function openRun(runId, name) {
+    var request = ++asked;
+    runTitle.textContent = name || "Run";
+    if (!panel.open) panel.showModal();
+    if (!runId) {
+      setRunHash("");
+      say("No run yet: no agent has started on this, so there is no diagram to show.");
+      return;
+    }
+    setRunHash(runId);
+    say("Loading the run…");
+    fetch("/api/runs/" + encodeURI(runId), { cache: "no-store" })
+      .then(function (response) {
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error("status " + response.status);
+        return response.json();
+      })
+      .then(
+        function (run) {
+          if (request !== asked) return;
+          if (run) showRun(run, name);
+          else say("This run was not found: its log is no longer in the runs folder.");
+        },
+        function () {
+          if (request === asked) say("Watcher not reachable: the run could not be loaded.");
+        }
+      );
+  }
+
+  document.getElementById("run-close").addEventListener("click", function () { panel.close(); });
+  panel.addEventListener("click", function (event) {
+    if (event.target === panel) panel.close(); // a click on the backdrop
+  });
+  panel.addEventListener("close", function () {
+    asked += 1;
+    setRunHash("");
+  });
+
+  // An address that names a run opens it, with or without a card for it.
+  function openFromAddress() {
+    if (location.hash.indexOf(RUN_HASH) !== 0) return;
+    var runId;
+    try {
+      runId = decodeURI(location.hash.slice(RUN_HASH.length));
+    } catch (error) {
+      return;
+    }
+    if (runId) openRun(runId, "");
+  }
+
+  window.addEventListener("hashchange", openFromAddress);
+  openFromAddress();
 
   project.addEventListener("change", function () {
     chosen = project.value;

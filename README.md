@@ -45,6 +45,15 @@ The page is a board with four columns across every watched repo:
 
 Each card shows its repo and title and links to GitHub: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
+Clicking a card opens a large panel with the flow diagram of the issue's latest run, read from its log in `runs/`:
+
+- three columns for the pipeline's stages (implement, review, fix), each marked done, failed, running, not started or skipped. A finished run that needed no fix pass shows fix as skipped;
+- one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
+- arrows meaning "this triggered that", also from a sub-agent to what it started itself;
+- every node coloured by its status, and above the diagram how the run ended and how long it took.
+
+A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the diagram that could be read; a stage that never reported a result in a run that is over is shown as failed. Close the panel (the button, Esc or a click outside it) to return to the board where you left it. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly.
+
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 
 The page follows your system's light or dark setting.

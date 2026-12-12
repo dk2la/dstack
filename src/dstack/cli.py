@@ -168,16 +168,20 @@ def run_watch(
     once: bool = False,
     ui_port: int | None = None,
     board: BoardSource | None = None,
+    runs_dir: Path | None = None,
     open_browser: Callable[[str], Any] = webbrowser.open,
 ) -> int:
-    """Run the watcher under its lock; with `ui_port`, serve `board` for as long as it runs."""
+    """Run the watcher under its lock; with `ui_port`, serve `board` for as long as it runs.
+
+    The page's run diagrams are read from the logs in `runs_dir`.
+    """
     server: UiServer | None = None
     if ui_port is not None:
         if board is None:
             raise ValueError("the page needs a board to serve")
         # Bound before the lock and before any polling: no watcher without its page.
         try:
-            server = UiServer(board, ui_port)
+            server = UiServer(board, ui_port, runs_dir)
         except PortUnavailable as error:
             notifier.line(f"error: {error}. Choose another one with --port N.")
             return 1
@@ -213,9 +217,10 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
         return 1
     home = cfg.state_dir()
     github, workspace, agent = GitHub(), Workspace(home), Agent()
-    pipeline = Pipeline(config, github, workspace, agent, cfg.runs_dir())
+    runs_dir = cfg.runs_dir()
+    pipeline = Pipeline(config, github, workspace, agent, runs_dir)
     # Only the page needs the board: without --ui nothing refreshes it and GitHub is not asked.
-    board = Board(config, github) if ui_port is not None else None
+    board = Board(config, github, runs_dir) if ui_port is not None else None
     watcher = Watcher(
         config, github, workspace, agent, pipeline.run, notifier,
         on_pass_end=board.refresh if board else None,
@@ -225,7 +230,10 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
-    return run_watch(config, watcher, notifier, home, once=once, ui_port=ui_port, board=board)
+    return run_watch(
+        config, watcher, notifier, home,
+        once=once, ui_port=ui_port, board=board, runs_dir=runs_dir,
+    )  # fmt: skip
 
 
 def missing_tools(command: str, which: Callable[[str], Any] = shutil.which) -> list[str]:

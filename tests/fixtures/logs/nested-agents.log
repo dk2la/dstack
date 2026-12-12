@@ -1,0 +1,13 @@
+{"type": "system", "subtype": "hook_started", "hook_event": "SessionStart", "session_id": "s"}
+{"type": "system", "subtype": "init", "session_id": "s", "cwd": "/work", "model": "claude-fable-5-2"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a1", "name": "Agent", "input": {"description": "Plan the change", "run_in_background": false, "prompt": "Do the work."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a2", "name": "Skill", "input": {"skill": "mattpocock-skills:research"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "a1", "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "a2", "type": "tool_result", "content": "Launching skill"}]}, "parent_tool_use_id": "a1", "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a3", "name": "Agent", "input": {"description": "Search the docs", "run_in_background": false, "prompt": "Do the work."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "a1", "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a4", "name": "Bash", "input": {"command": "grep -r parse docs", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "a3", "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "a4", "type": "tool_result", "content": "hits"}]}, "parent_tool_use_id": "a3", "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "a5", "name": "Skill", "input": {"skill": "mattpocock-skills:tdd"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "a3", "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "a5", "type": "tool_result", "content": "Launching skill"}]}, "parent_tool_use_id": "a3", "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "a3", "type": "tool_result", "content": "found"}]}, "parent_tool_use_id": "a1", "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "a1", "type": "tool_result", "content": "planned"}]}, "parent_tool_use_id": null, "session_id": "s"}
+{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 90000, "num_turns": 5, "result": "{\"status\": \"done\", \"summary\": \"Implemented.\", \"questions\": \"\"}", "structured_output": {"status": "done", "summary": "Implemented.", "questions": ""}, "session_id": "s"}
