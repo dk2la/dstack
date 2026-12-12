@@ -7,10 +7,24 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dstack.config import Config
-from dstack.github import IN_PROGRESS, READY, GitHubError, Issue, IssueReader
+from dstack.github import (
+    DONE,
+    FAILED,
+    IN_PROGRESS,
+    NEEDS_INFO,
+    READY,
+    GitHubError,
+    Issue,
+    IssueReader,
+    PullRequest,
+)
+from dstack.pipeline import closed_issues
 from dstack.watcher import oldest_first, queue_note, resolver
+from dstack.workspace import branch_name
 
 COLUMNS = ("queued", "working", "needs_you", "done")
+# Needs you, top to bottom: what is ready to ship, what a failed run left behind, what was asked.
+NEEDS_YOU_ORDER = ("release", "failed_run", "needs_info")
 
 Card = dict[str, Any]
 
@@ -73,16 +87,46 @@ class Board:
             raise bug
 
     def _repo_cards(self, repo: str) -> dict[str, list[Card]]:
-        resolved = resolver(self._github, repo)
+        github, develop = self._github, self._config.integration_branch
+        resolved = resolver(github, repo)
+
+        def issues(label: str) -> list[Issue]:
+            return oldest_first(github.list_issues(repo, label))
+
+        def own_pr(issue: Issue) -> PullRequest | None:
+            return github.find_pr(repo, branch_name(issue.number, issue.title), develop)
+
         # The note is the one `dstack status` prints beside the issue.
         queued = [
             _card(repo, issue, note=queue_note(issue, self._config.allowlist, resolved))
-            for issue in oldest_first(self._github.list_issues(repo, READY))
+            for issue in issues(READY)
         ]
-        working = [
-            _card(repo, issue) for issue in oldest_first(self._github.list_issues(repo, IN_PROGRESS))
+        working = [_card(repo, issue, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+
+        release = github.find_pr(repo, develop, self._config.release_branch)
+        releasing = closed_issues(release.body) if release else set()
+        needs_you: list[Card] = []
+        if release:
+            count = len(releasing)
+            note = f"release with {count} issue{'' if count == 1 else 's'}"
+            needs_you.append(_pr_card(repo, release, "release", note, closes=count))
+        left_open = [(issue, own_pr(issue)) for issue in issues(FAILED)]
+        needs_you += sorted(
+            (
+                _pr_card(repo, pr, "failed_run", f"left open by the failed run of #{issue.number}")
+                for issue, pr in left_open
+                if pr
+            ),
+            key=lambda card: (card["created_at"], card["number"]),
+        )
+        needs_you += [_card(repo, issue, group="needs_info") for issue in issues(NEEDS_INFO)]
+
+        # A finished issue waits in the release pull request that lists it.
+        done = [
+            _card(repo, issue, pr=release if issue.number in releasing else None)
+            for issue in issues(DONE)
         ]
-        return {"queued": queued, "working": working}
+        return {"queued": queued, "working": working, "needs_you": needs_you, "done": done}
 
     def _build(self) -> dict[str, Any]:
         columns: dict[str, list[Card]] = {column: [] for column in COLUMNS}
@@ -90,8 +134,17 @@ class Board:
             for column, cards in self._cards.get(repo, {}).items():
                 columns[column] += cards
         # Each repo's cards are already oldest first; this stable sort only interleaves the repos.
-        for name in ("queued", "working"):
+        for name in ("queued", "working", "done"):
             columns[name].sort(key=lambda card: card["created_at"])
+        # Stable again: within a repo a group is already oldest first, and two release pull
+        # requests that tie on both counts stay in the order of the repos.
+        columns["needs_you"].sort(
+            key=lambda card: (
+                NEEDS_YOU_ORDER.index(card["group"]),
+                -card["closes"],
+                card["created_at"],
+            )
+        )
         return {
             "repos": [
                 {
@@ -107,13 +160,37 @@ class Board:
         }
 
 
-def _card(repo: str, issue: Issue, *, note: str = "") -> Card:
+def _card(
+    repo: str, issue: Issue, *, note: str = "", pr: PullRequest | None = None, group: str = ""
+) -> Card:
+    """An issue's card. It links to the issue, and to `pr` when the issue has one."""
     return {
         "repo": repo,
+        "kind": "issue",
         "number": issue.number,
         "title": issue.title,
         "url": issue.url,
+        "pr_url": pr.url if pr else None,
         "author": issue.author,
         "note": note,
         "created_at": issue.created_at,
+        "group": group,
+        "closes": 0,
+    }
+
+
+def _pr_card(repo: str, pr: PullRequest, group: str, note: str, *, closes: int = 0) -> Card:
+    """A pull request's own card: its number, title and link are the pull request's."""
+    return {
+        "repo": repo,
+        "kind": "pull_request",
+        "number": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "pr_url": pr.url,
+        "author": "",
+        "note": note,
+        "created_at": pr.created_at,
+        "group": group,
+        "closes": closes,
     }

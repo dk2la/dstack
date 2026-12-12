@@ -30,10 +30,15 @@ class FakePr:
     body: str
     state: str = "open"
     comments: list[str] = field(default_factory=list)
+    repo: str = "dk2la/demo"
+    created_at: str = "2026-02-01T00:00:00Z"
 
     @property
     def url(self) -> str:
-        return f"https://github.com/dk2la/demo/pull/{self.number}"
+        return f"https://github.com/{self.repo}/pull/{self.number}"
+
+    def record(self) -> PullRequest:
+        return PullRequest(self.number, self.url, self.body, self.title, self.created_at)
 
 
 class FakeGitHub:
@@ -94,17 +99,17 @@ class FakeGitHub:
         self.comments.setdefault(number, []).append(body)
 
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None:
-        self._check("find_pr")
+        self._check("find_pr", repo)
         for pr in self.prs:
-            if (pr.head, pr.base, pr.state) == (head, base, "open"):
-                return PullRequest(pr.number, pr.url, pr.body)
+            if (pr.repo, pr.head, pr.base, pr.state) == (repo, head, base, "open"):
+                return pr.record()
         return None
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
         self._check("create_pr")
-        pr = FakePr(100 + len(self.prs), head, base, title, body)
+        pr = FakePr(100 + len(self.prs), head, base, title, body, repo=repo)
         self.prs.append(pr)
-        return PullRequest(pr.number, pr.url, body)
+        return pr.record()
 
     def _pr(self, number: int) -> FakePr:
         return next(pr for pr in self.prs if pr.number == number)

@@ -99,9 +99,14 @@ class _Failed(Exception):
         self.pr = pr
 
 
+def closed_issues(body: str) -> set[int]:
+    """The issues a pull request's body says it closes, as `Closes #N`."""
+    return {int(number) for number in re.findall(r"Closes #(\d+)", body)}
+
+
 def release_body(existing: str, issue: Issue) -> str:
     """The release pull request's body with `issue` in its list of included issues."""
-    if re.search(rf"Closes #{issue.number}\b", existing):
+    if issue.number in closed_issues(existing):
         return existing
     base = existing.rstrip() if existing.strip() else RELEASE_HEADER.rstrip()
     return f"{base}\n- Closes #{issue.number}: {issue.title}"

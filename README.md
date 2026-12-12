@@ -37,9 +37,13 @@ The page is a board with four columns across every watched repo:
 
 - **Queued**: every open `ready-for-agent` issue, oldest first, with the same notes `dstack status` gives: the open issues that block it, or that its author is not on the allowlist.
 - **Working**: every open `agent-in-progress` issue.
-- **Needs you** and **Done** are empty for now.
+- **Needs you**: everything waiting on your decision, in this order across all repos:
+  1. open release pull requests (integration branch into release branch), the one whose body lists the most `Closes #N` issues first, then the oldest;
+  2. pull requests left open by failed runs, that is, from the branches of open `agent-failed` issues;
+  3. open `needs-info` issues.
+- **Done**: every open `agent-done` issue. It leaves the column when its release is merged and the issue closes.
 
-Each card shows its repo and the issue title, and links to the issue on GitHub. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+Each card shows its repo and title and links to GitHub: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a working issue to its open pull request, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 

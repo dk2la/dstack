@@ -51,6 +51,8 @@ class PullRequest:
     number: int
     url: str
     body: str = ""
+    title: str = ""
+    created_at: str = ""
 
 
 def wait_for_ci(
@@ -92,6 +94,7 @@ class IssueReader(Protocol):
 
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
     def get_issue(self, repo: str, number: int) -> Issue | None: ...
+    def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None: ...
 
 
 class GitHub:
@@ -184,12 +187,18 @@ class GitHub:
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None:
         out = self._gh(
             "pr", "list", "-R", repo, "--head", head, "--base", base,
-            "--state", "open", "--limit", "1", "--json", "number,url,body",
+            "--state", "open", "--limit", "1", "--json", "number,url,body,title,createdAt",
         )  # fmt: skip
         found = json.loads(out)
         if not found:
             return None
-        return PullRequest(found[0]["number"], found[0]["url"], found[0]["body"] or "")
+        return PullRequest(
+            number=found[0]["number"],
+            url=found[0]["url"],
+            body=found[0]["body"] or "",
+            title=found[0].get("title") or "",
+            created_at=found[0].get("createdAt") or "",
+        )
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
         out = self._gh(
@@ -197,7 +206,8 @@ class GitHub:
             "--title", title, "--body-file", "-", stdin=body,
         )  # fmt: skip
         url = out.strip().splitlines()[-1]
-        return PullRequest(int(url.rstrip("/").rsplit("/", 1)[-1]), url, body)
+        # `gh pr create` prints only the URL, so the creation time is left empty here.
+        return PullRequest(int(url.rstrip("/").rsplit("/", 1)[-1]), url, body, title)
 
     def edit_pr_body(self, repo: str, number: int, body: str) -> None:
         self._gh("pr", "edit", str(number), "-R", repo, "--body-file", "-", stdin=body)
