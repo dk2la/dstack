@@ -114,6 +114,7 @@
   .card .title { display: block; font-weight: 600; text-decoration: none; }
   .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
   .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
+  .card .pr { display: inline-block; margin-top: 3px; font-size: 13px; color: var(--muted); }
   footer { padding: 0 24px 24px; }
   #legend { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; }
   #legend li { display: flex; align-items: center; gap: 7px; }
@@ -248,20 +249,24 @@
     return active;
   }
 
+  // A link out to GitHub, or plain text when the address is not one to follow.
+  function link(className, text, url) {
+    if (!isWebLink(url)) return element("span", className, text);
+    var anchor = element("a", className, text);
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    return anchor;
+  }
+
   function renderCard(card) {
     var item = element("li", "card");
-    item.appendChild(element("span", "repo", card.repo + " #" + card.number));
-    var title;
-    if (isWebLink(card.url)) {
-      title = element("a", "title", card.title);
-      title.href = card.url;
-      title.target = "_blank";
-      title.rel = "noopener noreferrer";
-    } else {
-      title = element("span", "title", card.title);
-    }
-    item.appendChild(title);
+    var isPr = card.kind === "pull_request";
+    item.appendChild(element("span", "repo", card.repo + (isPr ? " PR #" : " #") + card.number));
+    item.appendChild(link("title", card.title, card.url));
     if (card.note) item.appendChild(element("div", "note", card.note));
+    // A pull request's card already links to it; an issue's card adds the link.
+    if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));
     return item;
   }
 

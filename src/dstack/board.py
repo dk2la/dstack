@@ -4,15 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from enum import IntEnum
 from typing import Any
 
 from dstack.config import Config
-from dstack.github import IN_PROGRESS, READY, GitHubError, Issue, IssueReader
+from dstack.github import (
+    DONE,
+    FAILED,
+    IN_PROGRESS,
+    NEEDS_INFO,
+    READY,
+    GitHubError,
+    Issue,
+    GitHubReader,
+    PullRequest,
+    closed_issues,
+)
 from dstack.watcher import oldest_first, queue_note, resolver
+from dstack.workspace import branch_issue, branch_name
 
 COLUMNS = ("queued", "working", "needs_you", "done")
 
+
+class Group(IntEnum):
+    """Needs you, top to bottom."""
+
+    RELEASE = 0  # what is ready to ship
+    FAILED_RUN = 1  # what a failed run left behind
+    QUESTION = 2  # what was asked
+
+
 Card = dict[str, Any]
+_Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
 
 
 def _utc_now() -> datetime:
@@ -31,14 +54,14 @@ class Board:
     def __init__(
         self,
         config: Config,
-        github: IssueReader,
+        github: GitHubReader,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._config = config
         self._github = github
         self._now = now
         self._repos = list(config.repos)
-        self._cards: dict[str, dict[str, list[Card]]] = {}
+        self._cards: dict[str, dict[str, list[_Placed]]] = {}
         self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
         self._repo_refreshed_at: dict[str, str] = {}
         self._refreshed_at: str | None = None
@@ -72,26 +95,75 @@ class Board:
         if bug is not None:
             raise bug
 
-    def _repo_cards(self, repo: str) -> dict[str, list[Card]]:
-        resolved = resolver(self._github, repo)
+    def _repo_cards(self, repo: str) -> dict[str, list[_Placed]]:
+        github, integration = self._github, self._config.integration_branch
+        resolved = resolver(github, repo)
+
+        def issues(label: str) -> list[Issue]:
+            return oldest_first(github.list_issues(repo, label))
+
+        # One call finds every issue's pull request. A branch is matched by its issue number,
+        # so retitling the issue after its run does not lose the pull request; the branch the
+        # issue would get today wins if it has left more than one open.
+        by_issue: dict[int, list[PullRequest]] = {}
+        for pr in github.list_prs(repo, integration):
+            if (number := branch_issue(pr.head)) is not None:
+                by_issue.setdefault(number, []).append(pr)
+
+        def own_pr(issue: Issue) -> PullRequest | None:
+            found = by_issue.get(issue.number, [])
+            current = branch_name(issue.number, issue.title)
+            return next((pr for pr in found if pr.head == current), found[0] if found else None)
+
         # The note is the one `dstack status` prints beside the issue.
         queued = [
-            _card(repo, issue, note=queue_note(issue, self._config.allowlist, resolved))
-            for issue in oldest_first(self._github.list_issues(repo, READY))
+            _card(
+                repo,
+                issue,
+                note=queue_note(issue, self._config.allowlist, resolved),
+                pr=own_pr(issue),
+            )
+            for issue in issues(READY)
         ]
-        working = [
-            _card(repo, issue) for issue in oldest_first(self._github.list_issues(repo, IN_PROGRESS))
+        working = [_card(repo, issue, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+
+        release = github.find_pr(repo, integration, self._config.release_branch)
+        releasing = closed_issues(release.body) if release else set()
+        needs_you: list[_Placed] = []
+        if release:
+            count = len(releasing)
+            note = f"release with {count} issue{'' if count == 1 else 's'}"
+            # The release carrying the most issues first, then the oldest.
+            order = (Group.RELEASE, -count, release.created_at)
+            needs_you.append(_pr_card(repo, release, note, order))
+        for issue in issues(FAILED):
+            if pr := own_pr(issue):
+                note = f"left open by the failed run of #{issue.number}"
+                order = (Group.FAILED_RUN, pr.created_at, pr.number)
+                needs_you.append(_pr_card(repo, pr, note, order))
+        needs_you += [
+            _card(repo, issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
+            for issue in issues(NEEDS_INFO)
         ]
-        return {"queued": queued, "working": working}
+
+        # A finished issue waits in the release pull request that lists it.
+        done = [
+            _card(repo, issue, pr=release if issue.number in releasing else None)
+            for issue in issues(DONE)
+        ]
+        return {"queued": queued, "working": working, "needs_you": needs_you, "done": done}
 
     def _build(self) -> dict[str, Any]:
-        columns: dict[str, list[Card]] = {column: [] for column in COLUMNS}
+        placed: dict[str, list[_Placed]] = {column: [] for column in COLUMNS}
         for repo in self._repos:
             for column, cards in self._cards.get(repo, {}).items():
-                columns[column] += cards
-        # Each repo's cards are already oldest first; this stable sort only interleaves the repos.
-        for name in ("queued", "working"):
-            columns[name].sort(key=lambda card: card["created_at"])
+                placed[column] += cards
+        # Each card says where it sorts in its column. The sort is stable, so cards that tie
+        # keep the order of the repos, and within a repo the order GitHub's issues came in.
+        columns = {
+            column: [card for _, card in sorted(cards, key=lambda pair: pair[0])]
+            for column, cards in placed.items()
+        }
         return {
             "repos": [
                 {
@@ -107,13 +179,39 @@ class Board:
         }
 
 
-def _card(repo: str, issue: Issue, *, note: str = "") -> Card:
+def _card(
+    repo: str,
+    issue: Issue,
+    *,
+    note: str = "",
+    pr: PullRequest | None = None,
+    order: tuple[Any, ...] | None = None,
+) -> _Placed:
+    """An issue's card, oldest first unless `order` says otherwise.
+
+    It links to the issue, and to `pr` when the issue has one.
+    """
+    card = _face(repo, "issue", issue, pr, issue.author, note)
+    return order or (issue.created_at,), card
+
+
+def _pr_card(repo: str, pr: PullRequest, note: str, order: tuple[Any, ...]) -> _Placed:
+    """A pull request's own card: its number, title and link are the pull request's."""
+    return order, _face(repo, "pull_request", pr, pr, "", note)
+
+
+def _face(
+    repo: str, kind: str, of: Issue | PullRequest, pr: PullRequest | None, author: str, note: str
+) -> Card:
+    """What every card carries, whichever kind it is, so the page reads them all alike."""
     return {
         "repo": repo,
-        "number": issue.number,
-        "title": issue.title,
-        "url": issue.url,
-        "author": issue.author,
+        "kind": kind,
+        "number": of.number,
+        "title": of.title,
+        "url": of.url,
+        "pr_url": pr.url if pr else None,
+        "author": author,
         "note": note,
-        "created_at": issue.created_at,
+        "created_at": of.created_at,
     }
