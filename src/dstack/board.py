@@ -4,20 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any
 
 from dstack.config import Config
-from dstack.github import IN_PROGRESS, READY, GitHubError, Issue
-from dstack.watcher import is_allowed, oldest_first, open_blockers, resolver
+from dstack.github import IN_PROGRESS, READY, GitHubError, Issue, IssueReader
+from dstack.watcher import oldest_first, queue_note, resolver
 
 COLUMNS = ("queued", "working", "needs_you", "done")
 
 Card = dict[str, Any]
-
-
-class BoardGitHub(Protocol):
-    def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
-    def get_issue(self, repo: str, number: int) -> Issue | None: ...
 
 
 def _utc_now() -> datetime:
@@ -36,7 +31,7 @@ class Board:
     def __init__(
         self,
         config: Config,
-        github: BoardGitHub,
+        github: IssueReader,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._config = config
@@ -44,7 +39,7 @@ class Board:
         self._now = now
         self._repos = list(config.repos)
         self._cards: dict[str, dict[str, list[Card]]] = {}
-        self._unreachable: set[str] = set()
+        self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
         self._repo_refreshed_at: dict[str, str] = {}
         self._refreshed_at: str | None = None
         self._snapshot = self._build()
@@ -54,28 +49,36 @@ class Board:
         return self._snapshot
 
     def refresh(self) -> None:
-        """Ask GitHub for every repo's cards. A repo that fails keeps the ones it had."""
+        """Ask GitHub for every repo's cards. A repo that fails keeps the ones it had.
+
+        Every repo is tried and the snapshot is always rebuilt. An error that is not
+        GitHub's is a bug here: its repo is marked like an outage, and it is raised
+        once the snapshot is in place, for the watcher's hook to report.
+        """
+        bug: Exception | None = None
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
-            except GitHubError:
-                # Anything else is a bug here, and is left to the watcher's hook to report.
-                self._unreachable.add(repo)
+            except Exception as error:  # noqa: BLE001 - one repo must not cost the others theirs
+                self._errors[repo] = str(error) or type(error).__name__
+                if not isinstance(error, GitHubError):
+                    bug = bug or error
                 continue
             stamp = self._now().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             self._cards[repo] = cards
-            self._unreachable.discard(repo)
+            self._errors.pop(repo, None)
             self._repo_refreshed_at[repo] = self._refreshed_at = stamp
         self._snapshot = self._build()  # one assignment: readers see the old or the new
+        if bug is not None:
+            raise bug
 
     def _repo_cards(self, repo: str) -> dict[str, list[Card]]:
         resolved = resolver(self._github, repo)
-        queued: list[Card] = []
-        for issue in oldest_first(self._github.list_issues(repo, READY)):
-            allowed = is_allowed(issue, self._config.allowlist)
-            # As in `dstack status`: an issue that will never start is not asked for blockers.
-            blocking = list(open_blockers(issue, resolved)) if allowed else []
-            queued.append(_card(repo, issue, author_allowed=allowed, blockers=blocking))
+        # The note is the one `dstack status` prints beside the issue.
+        queued = [
+            _card(repo, issue, note=queue_note(issue, self._config.allowlist, resolved))
+            for issue in oldest_first(self._github.list_issues(repo, READY))
+        ]
         working = [
             _card(repo, issue) for issue in oldest_first(self._github.list_issues(repo, IN_PROGRESS))
         ]
@@ -93,7 +96,8 @@ class Board:
             "repos": [
                 {
                     "name": repo,
-                    "reachable": repo not in self._unreachable,
+                    "reachable": repo not in self._errors,
+                    "error": self._errors.get(repo),
                     "refreshed_at": self._repo_refreshed_at.get(repo),
                 }
                 for repo in self._repos
@@ -103,18 +107,13 @@ class Board:
         }
 
 
-def _card(
-    repo: str, issue: Issue, *, author_allowed: bool = True, blockers: list[int] | None = None
-) -> Card:
+def _card(repo: str, issue: Issue, *, note: str = "") -> Card:
     return {
         "repo": repo,
-        "kind": "issue",
         "number": issue.number,
         "title": issue.title,
         "url": issue.url,
-        "pr_url": None,
         "author": issue.author,
-        "author_allowed": author_allowed,
-        "blockers": blockers or [],
+        "note": note,
         "created_at": issue.created_at,
     }

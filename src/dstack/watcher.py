@@ -42,6 +42,17 @@ def open_blockers(issue: Issue, is_resolved: Callable[[int], bool]) -> Iterator[
     return (number for number in blockers(issue.body) if not is_resolved(number))
 
 
+def queue_note(issue: Issue, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
+    """Why a queued issue will not start yet, or "" when nothing holds it back.
+
+    An issue that will never start is not asked for its blockers.
+    """
+    if not is_allowed(issue, allowlist):
+        return f"skipped: {issue.author} is not on the allowlist"
+    blocking = list(open_blockers(issue, is_resolved))
+    return "blocked by " + ", ".join(f"#{number}" for number in blocking) if blocking else ""
+
+
 def eligible_issues(
     issues: Iterable[Issue],
     allowlist: Iterable[str],

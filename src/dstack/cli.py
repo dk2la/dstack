@@ -17,7 +17,7 @@ from dstack import config as cfg
 from dstack.agent import Agent
 from dstack.board import Board
 from dstack.config import Config, ConfigError
-from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue
+from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue, IssueReader
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
 from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
@@ -25,9 +25,8 @@ from dstack.watcher import (
     AlreadyRunning,
     Reporter,
     Watcher,
-    is_allowed,
     oldest_first,
-    open_blockers,
+    queue_note,
     resolver,
     watcher_lock,
 )
@@ -46,11 +45,6 @@ class SetupGitHub(Protocol):
 
 class Cloner(Protocol):
     def ensure_clone(self, repo: str) -> Path: ...
-
-
-class StatusGitHub(Protocol):
-    def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
-    def get_issue(self, repo: str, number: int) -> Issue | None: ...
 
 
 def add_repo_command(
@@ -113,7 +107,7 @@ def add_repo_command(
         return 1
 
 
-def status_report(config: Config, github: StatusGitHub) -> str:
+def status_report(config: Config, github: IssueReader) -> str:
     if not config.repos:
         return "No repos registered. Add one with: dstack add owner/repo"
     lines: list[str] = []
@@ -127,7 +121,7 @@ def status_report(config: Config, github: StatusGitHub) -> str:
     return "\n".join(lines).rstrip()
 
 
-def _repo_status(repo: str, allowlist: Sequence[str], github: StatusGitHub) -> list[str]:
+def _repo_status(repo: str, allowlist: Sequence[str], github: IssueReader) -> list[str]:
     queue = oldest_first(github.list_issues(repo, READY))
     running = github.list_issues(repo, IN_PROGRESS)
     results = [
@@ -140,13 +134,7 @@ def _repo_status(repo: str, allowlist: Sequence[str], github: StatusGitHub) -> l
     resolved = resolver(github, repo)
     lines = ["  Queue"]
     for issue in queue:
-        note = ""
-        if not is_allowed(issue, allowlist):
-            note = f"skipped: {issue.author} is not on the allowlist"
-        else:
-            blocking = list(open_blockers(issue, resolved))
-            if blocking:
-                note = "blocked by " + ", ".join(f"#{number}" for number in blocking)
+        note = queue_note(issue, allowlist, resolved)
         lines.append(f"    #{issue.number} {issue.title}" + (f"  ({note})" if note else ""))
     if not queue:
         lines.append("    (empty)")

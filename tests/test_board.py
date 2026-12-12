@@ -91,12 +91,10 @@ def test_a_card_carries_its_repo_title_and_link(page: Page):
     [card] = page.column("queued")
 
     assert card["repo"] == DEMO
-    assert card["kind"] == "issue"
     assert card["number"] == 7
     assert card["title"] == "Add CSV export"
     assert card["url"] == "https://github.com/dk2la/demo/issues/7"
-    assert card["blockers"] == []
-    assert card["author_allowed"] is True
+    assert card["note"] == ""
 
 
 def test_a_queued_issue_names_its_open_blockers_only(page: Page):
@@ -106,7 +104,7 @@ def test_a_queued_issue_names_its_open_blockers_only(page: Page):
 
     [card] = page.column("queued")
 
-    assert card["blockers"] == [5, 999]
+    assert card["note"] == "blocked by #5, #999"
 
 
 def test_a_blocker_is_looked_up_in_the_cards_own_repo(page: Page):
@@ -115,7 +113,7 @@ def test_a_blocker_is_looked_up_in_the_cards_own_repo(page: Page):
 
     [card] = page.column("queued")
 
-    assert card["blockers"] == [5]
+    assert card["note"] == "blocked by #5"
 
 
 def test_a_queued_issue_from_a_stranger_says_so(page: Page):
@@ -124,7 +122,7 @@ def test_a_queued_issue_from_a_stranger_says_so(page: Page):
     [card] = page.column("queued")
 
     assert card["author"] == "stranger"
-    assert card["author_allowed"] is False
+    assert card["note"] == "skipped: stranger is not on the allowlist"
 
 
 def test_working_shows_every_open_in_progress_issue(page: Page):
@@ -176,6 +174,7 @@ def test_an_unreachable_repo_keeps_its_cards_and_is_marked(page: Page):
 
     assert reachable(board) == {DEMO: True, OTHER: False}
     assert cards(board["columns"]["queued"]) == [(DEMO, 1), (OTHER, 2), (DEMO, 4)]
+    assert {repo["name"]: bool(repo["error"]) for repo in board["repos"]} == {DEMO: False, OTHER: True}
     assert cards(board["columns"]["working"]) == [(OTHER, 3)]
     assert board["refreshed_at"] == "2026-12-12T10:01:00Z"
     assert {repo["name"]: repo["refreshed_at"] for repo in board["repos"]} == {
@@ -201,19 +200,27 @@ def test_a_repo_that_fails_half_way_through_its_refresh_keeps_all_its_cards(page
 
     assert reachable(board)[DEMO] is False
     assert cards(board["columns"]["working"]) == [(DEMO, 5)]
-    assert board["columns"]["queued"][0]["blockers"] == [5]
+    assert board["columns"]["queued"][0]["note"] == "blocked by #5"
 
 
-def test_a_bug_while_refreshing_is_raised_not_shown_as_an_outage(page: Page):
+def test_a_bug_while_refreshing_one_repo_is_raised_after_the_others_are_refreshed(page: Page):
+    page.github.add(OTHER, make_issue(2))
+    listed = page.github.list_issues
+
     def broken(repo: str, label: str, state: str = "open") -> list[Issue]:
-        raise TypeError("a bug, not the network")
+        if repo == DEMO:
+            raise TypeError("a bug, not the network")
+        return listed(repo, label, state)
 
     page.github.list_issues = broken  # type: ignore[method-assign]
 
     with pytest.raises(TypeError):
         page.board.refresh()
 
-    assert reachable(page.read()) == {DEMO: True, OTHER: True}
+    board = page.read()
+    assert reachable(board) == {DEMO: False, OTHER: True}
+    assert board["repos"][0]["error"] == "a bug, not the network"
+    assert cards(board["columns"]["queued"]) == [(OTHER, 2)]
 
 
 def test_with_github_down_the_refresh_time_stays_at_the_last_success(page: Page):

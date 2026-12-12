@@ -248,18 +248,6 @@
     return active;
   }
 
-  function cardNote(card) {
-    if (card.author_allowed === false) {
-      return (card.author || "the author") + " is not on the allowlist";
-    }
-    if (card.blockers && card.blockers.length) {
-      return "blocked by " + card.blockers.map(function (number) {
-        return "#" + number;
-      }).join(", ");
-    }
-    return "";
-  }
-
   function renderCard(card) {
     var item = element("li", "card");
     item.appendChild(element("span", "repo", card.repo + " #" + card.number));
@@ -273,8 +261,7 @@
       title = element("span", "title", card.title);
     }
     item.appendChild(title);
-    var note = cardNote(card);
-    if (note) item.appendChild(element("div", "note", note));
+    if (card.note) item.appendChild(element("div", "note", card.note));
     return item;
   }
 
@@ -292,7 +279,8 @@
     });
     unreachable.hidden = !down.length;
     unreachable.textContent = down.map(function (repo) {
-      return repo.name + " is unreachable; showing its cards from " +
+      return repo.name + " is unreachable" + (repo.error ? " (" + repo.error + ")" : "") +
+        "; showing its cards from " +
         (repo.refreshed_at ? clockTime(repo.refreshed_at) : "before the first refresh") + ".";
     }).join(" ");
 
