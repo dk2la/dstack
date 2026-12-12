@@ -41,7 +41,6 @@ class _Stage:
     def __init__(self, name: str) -> None:
         self.name = name
         self.status = "pending"
-        self.session: str | None = None
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
         self.root = _node(name, name, "session", name, "pending")
@@ -57,7 +56,8 @@ def _node(id: str, stage: str, kind: str, label: str, status: str) -> dict[str, 
 class _Run:
     def __init__(self) -> None:
         self.stages = [_Stage(name) for name in STAGES]
-        self.opened = 0  # sessions seen so far; more than there are stages are ignored
+        self.opened = 0  # sessions seen so far; any beyond the stages there are is ignored
+        self.session: str | None = None  # the name of the session being read, if it gave one
         self.arrows: list[dict[str, str]] = []
 
     @property
@@ -93,18 +93,23 @@ class _Run:
         even when the session's start event itself was lost.
         """
         session = event.get("session_id")
-        current = self.stage.session if self.stage else None
-        if isinstance(session, str) and session:
-            new = self.opened == 0 or session != current
+        session = session if isinstance(session, str) and session else None
+        kind = event.get("type")
+        started = kind == "system" and event.get("subtype") == "init"
+        if self.opened == 0:
+            new = session is not None or started or kind in ("assistant", "user", "result")
+        elif session is None:
+            new = started
+        elif self.session is None and self.stage and self.stage.status == "running":
+            new = False  # the session at work had lost its name; this is it
         else:
-            session = None
-            started = event.get("type") == "system" and event.get("subtype") == "init"
-            new = started or (self.opened == 0 and event.get("type") in ("assistant", "user", "result"))
+            new = session != self.session
+        self.session = session or self.session
         if not new:
             return
-        self.opened += 1
+        self.session = session
+        self.opened = min(self.opened + 1, len(self.stages) + 1)
         if self.stage is not None:
-            self.stage.session = session
             self._set(self.stage, "running")
 
     def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:

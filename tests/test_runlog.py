@@ -279,3 +279,27 @@ def test_a_session_beyond_the_third_adds_nothing():
     extra = recorded("implement-review-fix") + recorded("needs-info")
 
     assert nodes(parse_log(extra)) == [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "done")]
+
+
+def test_a_start_event_that_lost_its_session_name_still_opens_one_stage():
+    named = recorded("implement-only").split(b"\n", 2)[2]
+    log = b'{"type": "system", "subtype": "init"}\n' + named
+
+    assert nodes(parse_log(log)) == [
+        *IMPLEMENT_NODES,
+        root("review", "skipped"),
+        root("fix", "skipped"),
+    ]
+
+
+def test_sessions_that_name_themselves_nowhere_are_told_apart_by_their_start_events():
+    session = (
+        b'{"type": "system", "subtype": "init"}\n'
+        b'{"type": "result", "subtype": "success", "is_error": false}\n'
+    )
+
+    assert stages(parse_log(session * 2)) == {
+        "implement": "done",
+        "review": "done",
+        "fix": "skipped",
+    }

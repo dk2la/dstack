@@ -355,7 +355,10 @@
     open.type = "button";
     item.appendChild(open);
     item.addEventListener("click", function (event) {
-      if (!event.target.closest("a")) openRun(card.run_id, cardName(card));
+      if (event.target.closest("a")) return;
+      openRun(card.run_id, cardName(card), isPr
+        ? "No run: no agent run opened this pull request, so there is no diagram to show."
+        : "No run yet: no agent has started on this issue, so there is no diagram to show.");
     });
     return item;
   }
@@ -579,13 +582,13 @@
   }
 
   // Open the panel on a run. A card with no run opens it too, and says so.
-  function openRun(runId, name) {
+  function openRun(runId, name, withoutRun) {
     var request = ++asked;
     runTitle.textContent = name || "Run";
     if (!panel.open) panel.showModal();
     if (!runId) {
       setRunHash("");
-      say("No run yet: no agent has started on this, so there is no diagram to show.");
+      say(withoutRun);
       return;
     }
     setRunHash(runId);
