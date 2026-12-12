@@ -452,6 +452,8 @@ def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
             call("t7", "Skill", {"skill": "code-review"}),
             call("t8", "Bash", {"command": "after the second skill"}),
             call("t9", "Bash", {"command": "in a sub-agent never seen"}, parent="lost"),
+            call("t10", "Agent", {"description": "Search"}, parent="t2"),
+            call("t11", "Bash", {"command": "in the sub-agent's sub-agent"}, parent="t10"),
         )
     )
 
@@ -461,6 +463,7 @@ def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
         "implement-2": ["Bash: in the sub-agent"],
         "implement-3": ["Bash: in the sub-agent's skill"],
         "implement-4": ["Bash: after the second skill"],
+        "implement-5": ["Bash: in the sub-agent's sub-agent"],
     }
 
 

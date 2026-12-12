@@ -490,8 +490,8 @@
     return placed;
   }
 
-  // `open(node, box)` is called when a node is clicked, or chosen from the keyboard.
-  function drawDiagram(run, open) {
+  // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
+  function drawDiagram(run, onOpen) {
     var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
     var columns = stages.map(function (stage) {
       var own = nodes.filter(function (node) { return node.stage === stage.name; });
@@ -539,14 +539,14 @@
         at[node.id] = { x: x, y: y };
         var group = svg("g", {
           "class": "node " + node.kind + " s-" + node.status,
-          tabindex: 0, role: "button", "aria-expanded": "false",
+          tabindex: 0, role: "button", "aria-pressed": "false",
           "aria-label": kind + ": " + node.label + " (" + shown + "), show its commands"
         });
-        group.addEventListener("click", function () { open(node, group); });
+        group.addEventListener("click", function () { onOpen(node, group); });
         group.addEventListener("keydown", function (event) {
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault();
-          open(node, group);
+          onOpen(node, group);
         });
         group.appendChild(svg("title", {}, kind + ": " + node.label + " (" + shown + ")"));
         group.appendChild(svg("rect", {
@@ -579,13 +579,11 @@
   function listCommands(node) {
     var commands = Array.isArray(node.commands) ? node.commands : [];
     var title = element("h3", "", (KINDS[node.kind] || node.kind) + ": " + node.label);
-    if (commands.length) {
-      title.appendChild(element("span", "count",
-        commands.length + (commands.length === 1 ? " command" : " commands")));
-    }
     if (!commands.length) {
       return [title, element("p", "muted", "No commands were recorded for this node.")];
     }
+    title.appendChild(element("span", "count",
+      commands.length + (commands.length === 1 ? " command" : " commands")));
     var list = element("ol");
     commands.forEach(function (command) {
       list.appendChild(element("li")).appendChild(element("code", "", command));
@@ -620,11 +618,11 @@
     var diagram = drawDiagram(run, function (node, box) {
       if (opened) {
         opened.classList.remove("open");
-        opened.setAttribute("aria-expanded", "false");
+        opened.setAttribute("aria-pressed", "false");
       }
       opened = box;
       box.classList.add("open");
-      box.setAttribute("aria-expanded", "true");
+      box.setAttribute("aria-pressed", "true");
       commands.replaceChildren.apply(commands, listCommands(node));
       commands.scrollIntoView({ block: "nearest" });
     });

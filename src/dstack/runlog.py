@@ -154,7 +154,7 @@ class _Run:
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
-        label = " ".join(label.split())[:LABEL_LIMIT]
+        label = _one_line(label)[:LABEL_LIMIT]
         node = _node(f"{stage.name}-{len(stage.nodes)}", stage.name, kind, label, "running")
         stage.nodes.append(node)
         self.arrows.append({"from": caller["id"], "to": node["id"]})
@@ -232,15 +232,19 @@ class _Run:
 
 def _command(tool: str, arguments: dict[str, Any]) -> str:
     """One short line for a command: the tool's name and what it was pointed at."""
-    tool = " ".join(tool.split())[:LABEL_LIMIT]
+    tool = _one_line(tool)[:LABEL_LIMIT]
     for key in SUMMARY_ARGUMENTS:
         value = arguments.get(key)
-        summary = " ".join(value.split()) if isinstance(value, str) else ""
+        summary = _one_line(value) if isinstance(value, str) else ""
         if summary:
             if len(summary) > COMMAND_LIMIT:
                 summary = summary[: COMMAND_LIMIT - 1] + "…"
             return f"{tool}: {summary}"
     return tool
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _blocks(event: dict[str, Any]) -> list[dict[str, Any]]:
