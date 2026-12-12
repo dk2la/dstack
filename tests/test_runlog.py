@@ -1,0 +1,364 @@
+"""The log parser, as a table: a recorded event stream in, a diagram out."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dstack.runlog import parse_log
+
+RECORDED = Path(__file__).parent / "fixtures" / "logs"
+
+# What the implement session of the recordings did: two skills, then two sub-agents
+# started from the second skill. Its shell commands and file reads are not nodes.
+IMPLEMENT_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+    ("implement-2", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-3", "agent", "Standards review of diff", "done"),
+    ("implement-4", "agent", "Spec review of diff", "done"),
+]
+IMPLEMENT_ARROWS = [
+    ("implement", "implement-1"),
+    ("implement-1", "implement-2"),
+    ("implement-2", "implement-3"),
+    ("implement-2", "implement-4"),
+]
+REVIEW_NODES = [
+    ("review", "session", "review", "done"),
+    ("review-1", "agent", "Standards review of diff", "done"),
+]
+REVIEW_ARROWS = [("review", "review-1")]
+
+
+def recorded(name: str) -> bytes:
+    return (RECORDED / f"{name}.log").read_bytes()
+
+
+def stages(diagram: dict[str, Any]) -> dict[str, str]:
+    return {stage["name"]: stage["status"] for stage in diagram["stages"]}
+
+
+def nodes(diagram: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+    return [(n["id"], n["kind"], n["label"], n["status"]) for n in diagram["nodes"]]
+
+
+def arrows(diagram: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(arrow["from"], arrow["to"]) for arrow in diagram["arrows"]]
+
+
+def root(stage: str, status: str) -> tuple[str, str, str, str]:
+    return (stage, "session", stage, status)
+
+
+CASES: list[tuple[str, bool, dict[str, str], list[Any], list[Any], str]] = [
+    (
+        "implement-only",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*IMPLEMENT_NODES, root("review", "skipped"), root("fix", "skipped")],
+        IMPLEMENT_ARROWS,
+        "done",
+    ),
+    (
+        "implement-only",
+        True,
+        {"implement": "done", "review": "pending", "fix": "pending"},
+        [*IMPLEMENT_NODES, root("review", "pending"), root("fix", "pending")],
+        IMPLEMENT_ARROWS,
+        "running",
+    ),
+    (
+        "implement-review",
+        False,
+        {"implement": "done", "review": "done", "fix": "skipped"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "skipped")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "implement-review-fix",
+        False,
+        {"implement": "done", "review": "done", "fix": "done"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "done")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "needs-info",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [root("implement", "done"), root("review", "skipped"), root("fix", "skipped")],
+        [],
+        "needs-info",
+    ),
+    (
+        # A sub-agent that triggers a skill and starts a sub-agent of its own.
+        "nested-agents",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "done"),
+            ("implement-1", "agent", "Plan the change", "done"),
+            ("implement-2", "skill", "mattpocock-skills:research", "done"),
+            ("implement-3", "agent", "Search the docs", "done"),
+            ("implement-4", "skill", "mattpocock-skills:tdd", "done"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [
+            ("implement", "implement-1"),
+            ("implement-1", "implement-2"),
+            ("implement-2", "implement-3"),
+            ("implement-3", "implement-4"),
+        ],
+        "done",
+    ),
+    (
+        "failed-agent",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "done"),
+            ("implement-1", "agent", "Standards review of diff", "failed"),
+            ("implement-2", "agent", "Spec review of diff", "done"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [("implement", "implement-1"), ("implement", "implement-2")],
+        "done",
+    ),
+    (
+        "failed-session",
+        False,
+        {"implement": "failed", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "failed"),
+            *IMPLEMENT_NODES[1:],
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        IMPLEMENT_ARROWS,
+        "failed",
+    ),
+    (
+        # No result event, and the run is still going: the sub-agent is at work.
+        "interrupted",
+        True,
+        {"implement": "running", "review": "pending", "fix": "pending"},
+        [
+            root("implement", "running"),
+            ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+            ("implement-2", "agent", "Explore the code", "running"),
+            root("review", "pending"),
+            root("fix", "pending"),
+        ],
+        [("implement", "implement-1"), ("implement-1", "implement-2")],
+        "running",
+    ),
+    (
+        # The same log once the run is over: what never finished was interrupted.
+        "interrupted",
+        False,
+        {"implement": "failed", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "failed"),
+            ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+            ("implement-2", "agent", "Explore the code", "failed"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [("implement", "implement-1"), ("implement-1", "implement-2")],
+        "failed",
+    ),
+    (
+        # The review's result event is cut off mid-line.
+        "truncated",
+        False,
+        {"implement": "done", "review": "failed", "fix": "skipped"},
+        [
+            *IMPLEMENT_NODES,
+            root("review", "failed"),
+            REVIEW_NODES[1],
+            root("fix", "skipped"),
+        ],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "failed",
+    ),
+    (
+        # Stderr text, JSON that is not an object, unknown event types, misshapen events.
+        "noisy",
+        False,
+        {"implement": "done", "review": "done", "fix": "skipped"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "skipped")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "empty",
+        False,
+        {"implement": "skipped", "review": "skipped", "fix": "skipped"},
+        [root("implement", "skipped"), root("review", "skipped"), root("fix", "skipped")],
+        [],
+        "unknown",
+    ),
+    (
+        "empty",
+        True,
+        {"implement": "pending", "review": "pending", "fix": "pending"},
+        [root("implement", "pending"), root("review", "pending"), root("fix", "pending")],
+        [],
+        "running",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name, live, expected_stages, expected_nodes, expected_arrows, outcome",
+    CASES,
+    ids=[f"{name}-{'live' if live else 'ended'}" for name, live, *_ in CASES],
+)
+def test_a_recorded_log_gives_its_diagram(
+    name: str,
+    live: bool,
+    expected_stages: dict[str, str],
+    expected_nodes: list[tuple[str, str, str, str]],
+    expected_arrows: list[tuple[str, str]],
+    outcome: str,
+):
+    diagram = parse_log(recorded(name), live=live)
+
+    assert stages(diagram) == expected_stages
+    assert nodes(diagram) == expected_nodes
+    assert arrows(diagram) == expected_arrows
+    assert diagram["outcome"] == outcome
+
+
+def test_every_node_says_which_stage_it_belongs_to():
+    diagram = parse_log(recorded("implement-review"))
+
+    assert {node["stage"] for node in diagram["nodes"] if node["id"].startswith("implement")} == {
+        "implement"
+    }
+    assert [node["stage"] for node in diagram["nodes"] if node["kind"] == "session"] == [
+        "implement",
+        "review",
+        "fix",
+    ]
+
+
+def test_a_stage_names_its_root_node():
+    diagram = parse_log(recorded("implement-review"))
+
+    assert [stage["root"] for stage in diagram["stages"]] == ["implement", "review", "fix"]
+
+
+def test_a_log_cut_anywhere_never_raises_and_only_ever_loses_the_tail():
+    whole = recorded("implement-review-fix")
+    full = nodes(parse_log(whole, live=True))
+
+    for end in range(0, len(whole), 97):
+        partial = [node[:3] for node in nodes(parse_log(whole[:end], live=True))]
+        partial = [node for node in partial if node[1] != "session"]
+
+        expected = [node[:3] for node in full if node[1] != "session"]
+        assert partial == expected[: len(partial)]
+
+
+def test_bytes_that_are_not_text_are_skipped():
+    damaged = b"\xff\xfe\x00 binary rubbish\n" + recorded("implement-only") + b"\x80\x81"
+
+    assert stages(parse_log(damaged)) == {
+        "implement": "done",
+        "review": "skipped",
+        "fix": "skipped",
+    }
+
+
+def test_a_session_beyond_the_third_adds_nothing():
+    extra = recorded("implement-review-fix") + recorded("needs-info")
+
+    assert nodes(parse_log(extra)) == [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "done")]
+
+
+def test_a_start_event_that_lost_its_session_name_still_opens_one_stage():
+    named = recorded("implement-only").split(b"\n", 2)[2]
+    log = b'{"type": "system", "subtype": "init"}\n' + named
+
+    assert nodes(parse_log(log)) == [
+        *IMPLEMENT_NODES,
+        root("review", "skipped"),
+        root("fix", "skipped"),
+    ]
+
+
+def test_sessions_that_name_themselves_nowhere_are_told_apart_by_their_start_events():
+    session = (
+        b'{"type": "system", "subtype": "init"}\n'
+        b'{"type": "result", "subtype": "success", "is_error": false}\n'
+    )
+
+    assert stages(parse_log(session * 2)) == {
+        "implement": "done",
+        "review": "done",
+        "fix": "skipped",
+    }
+
+
+def events(*recorded_events: dict[str, object]) -> bytes:
+    return b"\n".join(json.dumps(event).encode() for event in recorded_events)
+
+
+def session_result(session: str, answer: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "structured_output": answer,
+        "session_id": session,
+    }
+
+
+@pytest.mark.parametrize(
+    "left_blocking, outcome", [(["a bug"], "failed"), ([], "done"), (["  "], "done")]
+)
+def test_a_fix_session_that_leaves_blocking_findings_failed_the_run(
+    left_blocking: list[str], outcome: str
+):
+    diagram = parse_log(
+        events(
+            session_result("s-implement", {"status": "done", "summary": "", "questions": ""}),
+            session_result("s-review", {"blocking": ["a bug"], "minor": []}),
+            session_result(
+                "s-fix", {"unresolved_blocking": left_blocking, "unresolved_minor": ["a nit"]}
+            ),
+        )
+    )
+
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert diagram["outcome"] == outcome
+
+
+def test_an_implement_session_that_reports_anything_but_done_failed_the_run():
+    diagram = parse_log(events(session_result("s", {"status": "blocked", "summary": "stuck"})))
+
+    assert diagram["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bool):
+    late_call = {
+        "type": "assistant",
+        "session_id": "s",
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "tdd"}}
+            ]
+        },
+    }
+    diagram = parse_log(
+        events(session_result("s", {"status": "done", "summary": ""}), late_call), live=live
+    )
+
+    assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)

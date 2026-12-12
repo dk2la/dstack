@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import IntEnum
+from pathlib import Path
 from typing import Any
 
 from dstack.config import Config
@@ -20,6 +21,7 @@ from dstack.github import (
     PullRequest,
     closed_issues,
 )
+from dstack.runs import latest_runs
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -55,10 +57,12 @@ class Board:
         self,
         config: Config,
         github: GitHubReader,
+        runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._config = config
         self._github = github
+        self._runs_dir = runs_dir  # where the run logs are; without it no card has a run
         self._now = now
         self._repos = list(config.repos)
         self._cards: dict[str, dict[str, list[_Placed]]] = {}
@@ -115,17 +119,18 @@ class Board:
             current = branch_name(issue.number, issue.title)
             return next((pr for pr in found if pr.head == current), found[0] if found else None)
 
+        # A card opens the latest run of its issue, when a log of one exists.
+        runs = latest_runs(self._runs_dir, repo) if self._runs_dir else {}
+
+        def card(issue: Issue, **shown: Any) -> _Placed:
+            return _card(repo, issue, run_id=runs.get(issue.number), **shown)
+
         # The note is the one `dstack status` prints beside the issue.
         queued = [
-            _card(
-                repo,
-                issue,
-                note=queue_note(issue, self._config.allowlist, resolved),
-                pr=own_pr(issue),
-            )
+            card(issue, note=queue_note(issue, self._config.allowlist, resolved), pr=own_pr(issue))
             for issue in issues(READY)
         ]
-        working = [_card(repo, issue, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+        working = [card(issue, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
 
         release = github.find_pr(repo, integration, self._config.release_branch)
         releasing = closed_issues(release.body) if release else set()
@@ -140,15 +145,15 @@ class Board:
             if pr := own_pr(issue):
                 note = f"left open by the failed run of #{issue.number}"
                 order = (Group.FAILED_RUN, pr.created_at, pr.number)
-                needs_you.append(_pr_card(repo, pr, note, order))
+                needs_you.append(_pr_card(repo, pr, note, order, run_id=runs.get(issue.number)))
         needs_you += [
-            _card(repo, issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
+            card(issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
             for issue in issues(NEEDS_INFO)
         ]
 
         # A finished issue waits in the release pull request that lists it.
         done = [
-            _card(repo, issue, pr=release if issue.number in releasing else None)
+            card(issue, pr=release if issue.number in releasing else None)
             for issue in issues(DONE)
         ]
         return {"queued": queued, "working": working, "needs_you": needs_you, "done": done}
@@ -186,22 +191,34 @@ def _card(
     note: str = "",
     pr: PullRequest | None = None,
     order: tuple[Any, ...] | None = None,
+    run_id: str | None = None,
 ) -> _Placed:
     """An issue's card, oldest first unless `order` says otherwise.
 
     It links to the issue, and to `pr` when the issue has one.
     """
-    card = _face(repo, "issue", issue, pr, issue.author, note)
+    card = _face(repo, "issue", issue, pr, issue.author, note, run_id)
     return order or (issue.created_at,), card
 
 
-def _pr_card(repo: str, pr: PullRequest, note: str, order: tuple[Any, ...]) -> _Placed:
-    """A pull request's own card: its number, title and link are the pull request's."""
-    return order, _face(repo, "pull_request", pr, pr, "", note)
+def _pr_card(
+    repo: str, pr: PullRequest, note: str, order: tuple[Any, ...], run_id: str | None = None
+) -> _Placed:
+    """A pull request's own card: its number, title and link are the pull request's.
+
+    Its run, if it has one, is the run that opened it.
+    """
+    return order, _face(repo, "pull_request", pr, pr, "", note, run_id)
 
 
 def _face(
-    repo: str, kind: str, of: Issue | PullRequest, pr: PullRequest | None, author: str, note: str
+    repo: str,
+    kind: str,
+    of: Issue | PullRequest,
+    pr: PullRequest | None,
+    author: str,
+    note: str,
+    run_id: str | None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
     return {
@@ -214,4 +231,5 @@ def _face(
         "author": author,
         "note": note,
         "created_at": of.created_at,
+        "run_id": run_id,
     }

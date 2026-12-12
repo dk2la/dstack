@@ -74,6 +74,8 @@ dstack/
 │   ├── watcher.py          # poll loop, per-repo queue, lock file, crash recovery
 │   ├── notify.py           # terminal line, macOS notification
 │   ├── board.py            # the board snapshot, rebuilt once per watcher pass
+│   ├── runlog.py           # the log parser: one run log into a run diagram
+│   ├── runs.py             # runs: the log files in runs/, found and read by run id
 │   ├── ui.py               # the local page's read-only HTTP server (`watch --ui`)
 │   └── ui.html             # the page itself: one file, no build step
 └── tests/
