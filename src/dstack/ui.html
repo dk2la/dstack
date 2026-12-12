@@ -56,10 +56,19 @@
     letter-spacing: 0.08em;
     color: var(--muted);
   }
-  main { padding: 20px 24px; max-width: 960px; }
-  section { margin-bottom: 28px; }
+  main { padding: 20px 24px; }
   ul { list-style: none; margin: 0; padding: 0; }
+  a { color: inherit; }
   .muted { color: var(--muted); }
+  header .spacer { flex: 1; }
+  select {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+  }
   #notice {
     margin: 0;
     padding: 8px 24px;
@@ -68,19 +77,48 @@
     background: var(--surface);
     font-weight: 600;
   }
-  #repos li {
-    padding: 8px 12px;
+  #unreachable { margin: 0 0 14px; color: var(--status-failed); }
+  #board {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 860px) {
+    #board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    #board { grid-template-columns: minmax(0, 1fr); }
+  }
+  .column h2 { display: flex; align-items: center; gap: 7px; }
+  .column .count { font-weight: 400; }
+  .column .empty {
+    padding: 14px 12px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    color: var(--muted);
+  }
+  .card {
+    padding: 9px 12px;
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--surface);
-    margin-bottom: 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px;
+    margin-bottom: 8px;
+    overflow-wrap: anywhere;
   }
-  #repos .unreachable { margin-left: 10px; color: var(--status-failed); font-family: inherit; }
-  #legend { display: flex; flex-wrap: wrap; gap: 18px; }
+  .card .repo {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .card .title { display: block; font-weight: 600; text-decoration: none; }
+  .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
+  .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
+  footer { padding: 0 24px 24px; }
+  #legend { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; }
   #legend li { display: flex; align-items: center; gap: 7px; }
   .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .queued { background: var(--muted); }
   .working { background: var(--status-working); }
   .done { background: var(--status-done); }
   .needs-you { background: var(--status-needs-you); }
@@ -91,47 +129,182 @@
 <header>
   <h1>dstack</h1>
   <span class="muted" id="summary">connecting to the watcher…</span>
+  <span class="spacer"></span>
+  <label class="muted" for="project">Project</label>
+  <select id="project"><option value="">all projects</option></select>
 </header>
 <p id="notice" role="alert" hidden>Watcher not reachable. Showing the last data received.</p>
 <main>
-  <section>
-    <h2>Watched repos</h2>
-    <ul id="repos"></ul>
-  </section>
-  <section>
-    <h2>Statuses</h2>
-    <ul id="legend">
-      <li><span class="dot working"></span>Working</li>
-      <li><span class="dot done"></span>Done</li>
-      <li><span class="dot needs-you"></span>Needs you</li>
-      <li><span class="dot failed"></span>Failed</li>
-    </ul>
-  </section>
+  <p id="unreachable" hidden></p>
+  <div id="board">
+    <section class="column" data-column="queued">
+      <h2><span class="dot queued"></span>Queued <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="working">
+      <h2><span class="dot working"></span>Working <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="needs_you">
+      <h2><span class="dot needs-you"></span>Needs you <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="done">
+      <h2><span class="dot done"></span>Done <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+  </div>
 </main>
+<footer>
+  <ul id="legend" aria-label="Status colours">
+    <li><span class="dot working"></span>Working</li>
+    <li><span class="dot done"></span>Done</li>
+    <li><span class="dot needs-you"></span>Needs you</li>
+    <li><span class="dot failed"></span>Failed</li>
+  </ul>
+</footer>
 <script>
   "use strict";
   var POLL_MS = 5000;
+  var FILTER_KEY = "dstack.project";
+  var EMPTY = {
+    queued: "Nothing is queued.",
+    working: "No agent is working.",
+    needs_you: "Nothing needs you.",
+    done: "Nothing is done yet."
+  };
   var notice = document.getElementById("notice");
   var summary = document.getElementById("summary");
-  var repoList = document.getElementById("repos");
+  var unreachable = document.getElementById("unreachable");
+  var project = document.getElementById("project");
+  var columns = document.querySelectorAll("#board .column");
+  var board = null; // the last board received; kept on screen when a poll fails
 
-  function renderBoard(board) {
+  // The filter lives in this browser only: the server never hears about it.
+  function savedProject() {
+    try {
+      return localStorage.getItem(FILTER_KEY) || "";
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function saveProject(name) {
+    try {
+      localStorage.setItem(FILTER_KEY, name);
+    } catch (error) {
+      // storage is off: the choice lasts until the page is closed
+    }
+  }
+
+  var chosen = savedProject();
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function isWebLink(url) {
+    try {
+      return new URL(url).protocol === "https:";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function clockTime(stamp) {
+    var time = new Date(stamp);
+    return isNaN(time) ? stamp : time.toLocaleTimeString();
+  }
+
+  function age(stamp) {
+    var seconds = Math.max(0, Math.round((Date.now() - new Date(stamp)) / 1000));
+    if (isNaN(seconds)) return "";
+    if (seconds < 60) return " (" + seconds + "s ago)";
+    if (seconds < 3600) return " (" + Math.round(seconds / 60) + " min ago)";
+    return " (" + Math.round(seconds / 3600) + " h ago)";
+  }
+
+  function renderFilter(repos) {
+    var names = repos.map(function (repo) { return repo.name; });
+    // A saved choice for a repo that is no longer watched shows everything,
+    // but stays saved in case the repo comes back.
+    var active = names.indexOf(chosen) >= 0 ? chosen : "";
+    var wanted = [""].concat(names);
+    var shown = Array.prototype.map.call(project.options, function (option) {
+      return option.value;
+    });
+    if (wanted.join("\n") !== shown.join("\n")) {
+      project.replaceChildren();
+      wanted.forEach(function (name) {
+        var option = element("option", "", name || "all projects");
+        option.value = name;
+        project.appendChild(option);
+      });
+    }
+    project.value = active;
+    return active;
+  }
+
+  function renderCard(card) {
+    var item = element("li", "card");
+    item.appendChild(element("span", "repo", card.repo + " #" + card.number));
+    var title;
+    if (isWebLink(card.url)) {
+      title = element("a", "title", card.title);
+      title.href = card.url;
+      title.target = "_blank";
+      title.rel = "noopener noreferrer";
+    } else {
+      title = element("span", "title", card.title);
+    }
+    item.appendChild(title);
+    if (card.note) item.appendChild(element("div", "note", card.note));
+    return item;
+  }
+
+  function render() {
+    if (!board) return;
     var repos = board.repos || [];
-    summary.textContent =
-      repos.length === 1 ? "watching 1 repo" : "watching " + repos.length + " repos";
-    repoList.replaceChildren();
-    repos.forEach(function (repo) {
-      var item = document.createElement("li");
-      item.textContent = repo.name;
-      if (repo.reachable === false) {
-        var mark = document.createElement("span");
-        mark.className = "unreachable";
-        mark.textContent = "unreachable";
-        item.appendChild(mark);
+    var active = renderFilter(repos);
+    var watching = repos.length === 1 ? "watching 1 repo" : "watching " + repos.length + " repos";
+    summary.textContent = watching + " · " + (board.refreshed_at
+      ? "GitHub data refreshed " + clockTime(board.refreshed_at) + age(board.refreshed_at)
+      : "GitHub data not refreshed yet");
+
+    var down = repos.filter(function (repo) {
+      return repo.reachable === false && (!active || repo.name === active);
+    });
+    unreachable.hidden = !down.length;
+    unreachable.textContent = down.map(function (repo) {
+      return repo.name + " is unreachable" + (repo.error ? " (" + repo.error + ")" : "") +
+        "; showing its cards from " +
+        (repo.refreshed_at ? clockTime(repo.refreshed_at) : "before the first refresh") + ".";
+    }).join(" ");
+
+    Array.prototype.forEach.call(columns, function (column) {
+      var name = column.dataset.column;
+      var cards = ((board.columns || {})[name] || []).filter(function (card) {
+        return !active || card.repo === active;
+      });
+      var list = column.querySelector("ul");
+      list.replaceChildren();
+      cards.forEach(function (card) { list.appendChild(renderCard(card)); });
+      if (!cards.length) {
+        var empty = board.refreshed_at ? EMPTY[name] : "Waiting for the first refresh.";
+        list.appendChild(element("li", "empty", empty));
       }
-      repoList.appendChild(item);
+      column.querySelector(".count").textContent = cards.length ? cards.length : "";
     });
   }
+
+  project.addEventListener("change", function () {
+    chosen = project.value;
+    saveProject(chosen);
+    render();
+  });
 
   // A failed poll only raises the notice: whatever was rendered last stays on screen.
   function poll() {
@@ -140,14 +313,17 @@
         if (!response.ok) throw new Error("status " + response.status);
         return response.json();
       })
-      .then(function (board) {
-        renderBoard(board);
-        notice.hidden = true;
-      })
-      .catch(function () {
-        notice.hidden = false;
-        if (!repoList.children.length) summary.textContent = "no data yet";
-      })
+      .then(
+        function (received) {
+          board = received;
+          notice.hidden = true;
+          render(); // outside the failure branch: a drawing bug is not a lost watcher
+        },
+        function () {
+          notice.hidden = false;
+          if (!board) summary.textContent = "no data yet";
+        }
+      )
       .finally(function () {
         setTimeout(poll, POLL_MS);
       });

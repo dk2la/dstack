@@ -73,6 +73,7 @@ dstack/
 │   ├── pipeline.py         # one issue, start to finish
 │   ├── watcher.py          # poll loop, per-repo queue, lock file, crash recovery
 │   ├── notify.py           # terminal line, macOS notification
+│   ├── board.py            # the board snapshot, rebuilt once per watcher pass
 │   ├── ui.py               # the local page's read-only HTTP server (`watch --ui`)
 │   └── ui.html             # the page itself: one file, no build step
 └── tests/

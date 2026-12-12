@@ -7,7 +7,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 READY = "ready-for-agent"
 IN_PROGRESS = "agent-in-progress"
@@ -85,6 +85,13 @@ def wait_for_ci(
         if elapsed >= timeout_seconds:
             return "timeout"
         sleep(poll_seconds)
+
+
+class IssueReader(Protocol):
+    """The read-only part of GitHub that `dstack status` and the board need."""
+
+    def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
+    def get_issue(self, repo: str, number: int) -> Issue | None: ...
 
 
 class GitHub:

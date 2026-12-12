@@ -43,6 +43,7 @@ class FakeGitHub:
         self.prs: list[FakePr] = []
         self.ci: CiResult = "none"
         self.down = False
+        self.down_repos: set[str] = set()
         self.stranger_comments: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
         for issue in issues:
@@ -59,12 +60,12 @@ class FakeGitHub:
         return next(pr for pr in self.prs if pr.head == head)
 
     # -- the GitHub interface ---------------------------------------------
-    def _check(self, name: str) -> None:
-        if self.down or name in self.fail_on:
+    def _check(self, name: str, repo: str = "") -> None:
+        if self.down or repo in self.down_repos or name in self.fail_on:
             raise GitHubError(f"{name}: network is unreachable")
 
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]:
-        self._check("list_issues")
+        self._check("list_issues", repo)
         return [
             issue
             for (owner, _), issue in self.issues.items()
@@ -72,7 +73,7 @@ class FakeGitHub:
         ]
 
     def get_issue(self, repo: str, number: int) -> Issue | None:
-        self._check("get_issue")
+        self._check("get_issue", repo)
         return self.issues.get((repo, number))
 
     def issue_comments(self, repo: str, number: int) -> list[tuple[str, str]]:

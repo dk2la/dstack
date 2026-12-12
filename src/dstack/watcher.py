@@ -27,6 +27,32 @@ def blockers(body: str) -> list[int]:
     return found
 
 
+def oldest_first(issues: Iterable[Issue]) -> list[Issue]:
+    """The order a queue is worked in."""
+    return sorted(issues, key=lambda issue: (issue.created_at, issue.number))
+
+
+def is_allowed(issue: Issue, allowlist: Iterable[str]) -> bool:
+    """Whether the issue's author may queue work for an agent."""
+    return issue.author.lower() in {name.lower() for name in allowlist}
+
+
+def open_blockers(issue: Issue, is_resolved: Callable[[int], bool]) -> Iterator[int]:
+    """The issues named in the body's `Blocked by` lines that still block it, one at a time."""
+    return (number for number in blockers(issue.body) if not is_resolved(number))
+
+
+def queue_note(issue: Issue, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
+    """Why a queued issue will not start yet, or "" when nothing holds it back.
+
+    An issue that will never start is not asked for its blockers.
+    """
+    if not is_allowed(issue, allowlist):
+        return f"skipped: {issue.author} is not on the allowlist"
+    blocking = list(open_blockers(issue, is_resolved))
+    return "blocked by " + ", ".join(f"#{number}" for number in blocking) if blocking else ""
+
+
 def eligible_issues(
     issues: Iterable[Issue],
     allowlist: Iterable[str],
@@ -38,16 +64,16 @@ def eligible_issues(
     `is_resolved(n)` says whether issue #n no longer blocks others: it is
     closed or already `agent-done`.
     """
-    allowed = {name.lower() for name in allowlist}
+    allowed = list(allowlist)
     picked: list[Issue] = []
-    for issue in sorted(issues, key=lambda issue: (issue.created_at, issue.number)):
+    for issue in oldest_first(issues):
         if len(picked) >= limit:
             break
         if issue.state != "open" or READY not in issue.labels:
             continue
-        if issue.author.lower() not in allowed:
+        if not is_allowed(issue, allowed):
             continue
-        if not all(is_resolved(number) for number in blockers(issue.body)):
+        if any(open_blockers(issue, is_resolved)):
             continue
         picked.append(issue)
     return picked
@@ -101,6 +127,22 @@ def is_resolved(issue: Issue | None) -> bool:
     return issue is not None and (issue.state != "open" or DONE in issue.labels)
 
 
+class IssueLookup(Protocol):
+    def get_issue(self, repo: str, number: int) -> Issue | None: ...
+
+
+def resolver(github: IssueLookup, repo: str) -> Callable[[int], bool]:
+    """Says whether a repo's issue #n is resolved, asking GitHub once per issue."""
+    seen: dict[int, bool] = {}
+
+    def resolved(number: int) -> bool:
+        if number not in seen:
+            seen[number] = is_resolved(github.get_issue(repo, number))
+        return seen[number]
+
+    return resolved
+
+
 class Watcher:
     def __init__(
         self,
@@ -113,6 +155,7 @@ class Watcher:
         *,
         tasks_per_repo: int = 1,
         sleep: Callable[[float], None] = time.sleep,
+        on_pass_end: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.github = github
@@ -122,6 +165,7 @@ class Watcher:
         self.notifier = notifier
         self.tasks_per_repo = tasks_per_repo
         self.sleep = sleep
+        self.on_pass_end = on_pass_end
         self._tasks: dict[str, list[threading.Thread]] = {}
         self._recovered: set[str] = set()
         self._cleared = False
@@ -141,7 +185,10 @@ class Watcher:
             self.wait(timeout=60)
 
     def poll(self) -> None:
-        """One pass over every repo. A repo that cannot be reached is retried next pass."""
+        """One pass over every repo, then the end-of-pass hook if there is one.
+
+        A repo that cannot be reached is retried next pass.
+        """
         if not self._cleared:
             self.workspace.clear_worktrees()
             self._cleared = True
@@ -150,6 +197,11 @@ class Watcher:
                 self._poll_repo(repo)
             except Exception as error:  # noqa: BLE001 - usually the network; keep watching
                 self.notifier.line(f"{repo}: poll failed, will retry: {error}")
+        if self.on_pass_end is not None:
+            try:
+                self.on_pass_end()
+            except Exception as error:  # noqa: BLE001 - the hook is an extra; keep watching
+                self.notifier.line(f"end-of-pass hook failed: {error}")
 
     def wait(self, timeout: float | None = None) -> None:
         """Block until the running tasks end."""
@@ -168,13 +220,7 @@ class Watcher:
         if free <= 0:
             return
         ready = self.github.list_issues(repo, READY)
-        seen: dict[int, bool] = {}
-
-        def resolved(number: int) -> bool:
-            if number not in seen:
-                seen[number] = is_resolved(self.github.get_issue(repo, number))
-            return seen[number]
-
+        resolved = resolver(self.github, repo)
         for issue in eligible_issues(ready, self.config.allowlist, resolved, limit=free):
             self.notifier.line(f"{repo}#{issue.number} {issue.title}: starting")
             thread = threading.Thread(

@@ -6,17 +6,18 @@ import json
 import socket
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-from typing import Any
+from typing import Any, Protocol
 
 DEFAULT_PORT = 4747
 LOOPBACK = "127.0.0.1"
-COLUMNS = ("queued", "working", "needs_you", "done")
-
-
 LOCAL_NAMES = frozenset({"localhost", LOOPBACK})
+
+
+class BoardSource(Protocol):
+    def snapshot(self) -> Mapping[str, Any]: ...
 
 
 class PortUnavailable(Exception):
@@ -67,15 +68,14 @@ def _answers_on_localhost(port: int) -> bool:
 
 
 class UiServer:
-    """Serves the page and its JSON. Binds on creation; answers after `start()`."""
+    """Serves the page and its JSON. Binds on creation; answers after `start()`.
 
-    def __init__(self, repos: Sequence[str], port: int = DEFAULT_PORT) -> None:
+    It only ever hands out the board's latest snapshot and asks GitHub nothing itself.
+    """
+
+    def __init__(self, board: BoardSource, port: int = DEFAULT_PORT) -> None:
         self._page = resources.files("dstack").joinpath("ui.html").read_bytes()
-        self._board: dict[str, Any] = {
-            "repos": [{"name": repo, "reachable": True} for repo in repos],
-            "refreshed_at": None,
-            "columns": {column: [] for column in COLUMNS},
-        }
+        self._board = board
         if port and _answers_on_localhost(port):
             raise PortUnavailable(f"port {port} is already in use by another program")
         try:
@@ -117,7 +117,7 @@ class UiServer:
                 elif route == "/":
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
-                    self._send("application/json", json.dumps(ui._board).encode())
+                    self._send("application/json", json.dumps(ui._board.snapshot()).encode())
                 else:
                     self.send_error(404)
 
