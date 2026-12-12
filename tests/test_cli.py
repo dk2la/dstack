@@ -1,11 +1,16 @@
+import json
+import socket
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from dstack.cli import add_repo_command, status_report
+from dstack.cli import add_repo_command, run_watch, status_report
 from dstack.config import Config, load_config
 
-from .fakes import FakeGitHub, FakeWorkspace, make_issue
+from .fakes import FakeGitHub, FakeNotifier, FakeWorkspace, make_issue
 
 DEMO = "dk2la/demo"
 
@@ -172,3 +177,153 @@ def test_help_is_available(argv: list[str], capsys: pytest.CaptureFixture[str]):
 
     assert exit_info.value.code == 0
     assert "watch" in capsys.readouterr().out
+
+
+# -- watch --ui ------------------------------------------------------------
+
+
+class StubWatcher:
+    """Stands in for the watcher: records that it ran and what it saw meanwhile."""
+
+    def __init__(self, during: Callable[[], Any] | None = None) -> None:
+        self.runs: list[bool] = []
+        self.during = during
+        self.seen: Any = None
+
+    def run(self, once: bool = False) -> None:
+        self.runs.append(once)
+        if self.during:
+            self.seen = self.during()
+
+
+def page_url(notifier: FakeNotifier) -> str:
+    return next(line.split("page: ")[1] for line in notifier.lines if "page: " in line)
+
+
+def is_listening(url: str) -> bool:
+    try:
+        urllib.request.urlopen(url, timeout=2).close()
+    except OSError:
+        return False
+    return True
+
+
+def test_watch_parses_ui_and_port():
+    from dstack.cli import parse_args
+
+    assert parse_args(["watch"]).ui_port is None
+    assert parse_args(["watch", "--ui"]).ui_port == 4747
+    assert parse_args(["watch", "--once", "--ui", "--port", "5005"]).ui_port == 5005
+
+
+def test_port_without_ui_is_a_usage_error(capsys: pytest.CaptureFixture[str]):
+    from dstack.cli import parse_args
+
+    with pytest.raises(SystemExit) as exit_info:
+        parse_args(["watch", "--port", "5005"])
+
+    assert exit_info.value.code == 2
+    assert "--ui" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_watch_with_ui_serves_the_page_while_the_watcher_runs(tmp_path: Path, once: bool):
+    notifier = FakeNotifier()
+    opened: list[str] = []
+    watcher = StubWatcher(
+        during=lambda: json.loads(urllib.request.urlopen(page_url(notifier) + "api/board").read())
+    )
+
+    code = run_watch(
+        Config(repos=[DEMO]), watcher, notifier, tmp_path,
+        once=once, ui_port=0, open_browser=opened.append,
+    )  # fmt: skip
+
+    assert code == 0
+    assert watcher.runs == [once]
+    assert [repo["name"] for repo in watcher.seen["repos"]] == [DEMO]
+    assert opened == [page_url(notifier)]
+    assert not is_listening(page_url(notifier))
+
+
+def test_a_browser_that_will_not_open_is_not_an_error(tmp_path: Path):
+    def no_browser(url: str) -> None:
+        raise RuntimeError("no display")
+
+    notifier, watcher = FakeNotifier(), StubWatcher()
+
+    code = run_watch(
+        Config(repos=[DEMO]), watcher, notifier, tmp_path, ui_port=0, open_browser=no_browser
+    )
+
+    assert code == 0
+    assert watcher.runs == [False]
+    assert page_url(notifier).startswith("http://localhost:")
+
+
+def test_the_page_stops_when_the_watcher_is_interrupted(tmp_path: Path):
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    notifier = FakeNotifier()
+
+    with pytest.raises(KeyboardInterrupt):
+        run_watch(
+            Config(repos=[DEMO]), StubWatcher(during=interrupt), notifier, tmp_path,
+            ui_port=0, open_browser=lambda url: None,
+        )  # fmt: skip
+
+    assert not is_listening(page_url(notifier))
+
+
+def test_a_taken_port_stops_the_command_before_the_watcher_starts(tmp_path: Path):
+    notifier, watcher = FakeNotifier(), StubWatcher()
+    opened: list[str] = []
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+
+        code = run_watch(
+            Config(repos=[DEMO]), watcher, notifier, tmp_path,
+            ui_port=port, open_browser=opened.append,
+        )  # fmt: skip
+
+    assert code == 1
+    assert str(port) in notifier.lines[-1] and "--port" in notifier.lines[-1]
+    assert watcher.runs == []
+    assert opened == []
+    assert not (tmp_path / "watch.lock").exists()
+
+
+def test_the_page_does_not_outlive_a_watcher_that_could_not_take_the_lock(tmp_path: Path):
+    from dstack.watcher import watcher_lock
+
+    notifier, watcher = FakeNotifier(), StubWatcher()
+    opened: list[str] = []
+
+    with watcher_lock(tmp_path / "watch.lock"):
+        code = run_watch(
+            Config(repos=[DEMO]), watcher, notifier, tmp_path,
+            ui_port=0, open_browser=opened.append,
+        )  # fmt: skip
+
+    assert code == 1
+    assert watcher.runs == []
+    assert opened == []
+
+
+def test_watch_without_ui_starts_no_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def no_server(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a server was started without --ui")
+
+    monkeypatch.setattr("dstack.cli.UiServer", no_server)
+    notifier, watcher = FakeNotifier(), StubWatcher()
+    opened: list[str] = []
+
+    code = run_watch(Config(repos=[DEMO]), watcher, notifier, tmp_path, open_browser=opened.append)
+
+    assert code == 0
+    assert watcher.runs == [False]
+    assert opened == []
+    assert notifier.lines == [f"watching {DEMO} (every 60s)"]

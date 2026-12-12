@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -17,6 +18,7 @@ from dstack.config import Config, ConfigError
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, Issue
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
+from dstack.ui import DEFAULT_PORT, PortTaken, UiServer
 from dstack.watcher import AlreadyRunning, Watcher, blockers, is_resolved, watcher_lock
 from dstack.workspace import Workspace, WorkspaceError
 
@@ -151,7 +153,55 @@ def _repo_status(repo: str, allowed: set[str], github: StatusGitHub) -> list[str
     return lines
 
 
-def watch_command(once: bool) -> int:
+class Runnable(Protocol):
+    def run(self, once: bool = False) -> None: ...
+
+
+class Lines(Protocol):
+    def line(self, text: str) -> None: ...
+
+
+def run_watch(
+    config: Config,
+    watcher: Runnable,
+    notifier: Lines,
+    home: Path,
+    *,
+    once: bool = False,
+    ui_port: int | None = None,
+    open_browser: Callable[[str], Any] = webbrowser.open,
+) -> int:
+    """Run the watcher under its lock; with `ui_port`, serve the page for as long as it runs."""
+    server: UiServer | None = None
+    if ui_port is not None:
+        # Bound before the lock and before any polling: no watcher without its page.
+        try:
+            server = UiServer(config.repos, ui_port)
+        except PortTaken as error:
+            notifier.line(f"error: {error}. Choose another one with --port N.")
+            return 1
+    try:
+        with watcher_lock(home / "watch.lock"):
+            every = "one pass" if once else f"every {config.poll_interval_seconds}s"
+            notifier.line(f"watching {', '.join(config.repos)} ({every})")
+            if server is not None:
+                server.start()
+                notifier.line(f"page: {server.url}")
+                try:
+                    open_browser(server.url)
+                except Exception:  # noqa: BLE001 - the address is printed; the page is optional
+                    pass
+            watcher.run(once=once)
+    except AlreadyRunning as error:
+        notifier.line(f"error: {error}")
+        return 1
+    finally:
+        if server is not None:
+            server.close()
+    return 0
+
+
+def watch_command(once: bool, ui_port: int | None = None) -> int:
     config = cfg.load_config(cfg.config_path())
     notifier = Notifier()
     if not config.repos:
@@ -166,15 +216,7 @@ def watch_command(once: bool) -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
-    try:
-        with watcher_lock(home / "watch.lock"):
-            every = "one pass" if once else f"every {config.poll_interval_seconds}s"
-            notifier.line(f"watching {', '.join(config.repos)} ({every})")
-            watcher.run(once=once)
-    except AlreadyRunning as error:
-        notifier.line(f"error: {error}")
-        return 1
-    return 0
+    return run_watch(config, watcher, notifier, home, once=once, ui_port=ui_port)
 
 
 def missing_tools(command: str, which: Callable[[str], Any] = shutil.which) -> list[str]:
@@ -197,7 +239,7 @@ def _signed_out_of_github() -> bool:
     return done.returncode != 0
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="dstack",
         description="Watch GitHub issues and run Claude agents to implement them.",
@@ -207,8 +249,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     add.add_argument("repo", metavar="owner/repo")
     watch = commands.add_parser("watch", help="poll the registered repos and work their queues")
     watch.add_argument("--once", action="store_true", help="do a single pass, then exit")
+    watch.add_argument(
+        "--ui", action="store_true",
+        help="also serve a local web page while the watcher runs, and open it in the browser",
+    )  # fmt: skip
+    watch.add_argument(
+        "--port", type=int, metavar="N",
+        help=f"the page's port, with --ui (default {DEFAULT_PORT})",
+    )  # fmt: skip
     commands.add_parser("status", help="show each repo's queue, running task and recent results")
     args = parser.parse_args(argv)
+    if args.command == "watch":
+        if args.port is not None and not args.ui:
+            watch.error("--port needs --ui")
+        args.ui_port = (DEFAULT_PORT if args.port is None else args.port) if args.ui else None
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
 
     problems = missing_tools(args.command)
     if not problems and _signed_out_of_github():
@@ -224,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.repo, cfg.config_path(), GitHub(), Workspace(cfg.state_dir())
             )
         elif args.command == "watch":
-            code = watch_command(args.once)
+            code = watch_command(args.once, args.ui_port)
         else:
             print(status_report(cfg.load_config(cfg.config_path()), GitHub()))
             code = 0
