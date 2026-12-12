@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from dstack.config import Config
-from dstack.github import IN_PROGRESS, READY, Issue
+from dstack.github import IN_PROGRESS, READY, GitHubError, Issue
 from dstack.watcher import is_allowed, oldest_first, open_blockers, resolver
 
 COLUMNS = ("queued", "working", "needs_you", "done")
@@ -58,7 +58,8 @@ class Board:
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
-            except Exception:  # noqa: BLE001 - usually the network; the watcher reports it
+            except GitHubError:
+                # Anything else is a bug here, and is left to the watcher's hook to report.
                 self._unreachable.add(repo)
                 continue
             stamp = self._now().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -70,12 +71,14 @@ class Board:
     def _repo_cards(self, repo: str) -> dict[str, list[Card]]:
         resolved = resolver(self._github, repo)
         queued: list[Card] = []
-        for issue in self._github.list_issues(repo, READY):
+        for issue in oldest_first(self._github.list_issues(repo, READY)):
             allowed = is_allowed(issue, self._config.allowlist)
             # As in `dstack status`: an issue that will never start is not asked for blockers.
             blocking = list(open_blockers(issue, resolved)) if allowed else []
             queued.append(_card(repo, issue, author_allowed=allowed, blockers=blocking))
-        working = [_card(repo, issue) for issue in self._github.list_issues(repo, IN_PROGRESS)]
+        working = [
+            _card(repo, issue) for issue in oldest_first(self._github.list_issues(repo, IN_PROGRESS))
+        ]
         return {"queued": queued, "working": working}
 
     def _build(self) -> dict[str, Any]:
@@ -83,7 +86,7 @@ class Board:
         for repo in self._repos:
             for column, cards in self._cards.get(repo, {}).items():
                 columns[column] += cards
-        # Oldest first across repos; the sort is stable, so ties keep dstack.toml's order.
+        # Each repo's cards are already oldest first; this stable sort only interleaves the repos.
         for name in ("queued", "working"):
             columns[name].sort(key=lambda card: card["created_at"])
         return {

@@ -78,6 +78,13 @@ def test_queued_shows_every_open_ready_issue_oldest_first_across_repos(page: Pag
     assert cards(page.column("queued")) == [(DEMO, 1), (OTHER, 2), (DEMO, 3)]
 
 
+def test_issues_created_at_the_same_moment_are_ordered_by_number(page: Page):
+    for number in (9, 2, 5):
+        page.github.add(DEMO, make_issue(number, created_at="2026-01-01T00:00:00Z"))
+
+    assert cards(page.column("queued")) == [(DEMO, 2), (DEMO, 5), (DEMO, 9)]
+
+
 def test_a_card_carries_its_repo_title_and_link(page: Page):
     page.github.add(DEMO, make_issue(7, "Add CSV export"))
 
@@ -149,7 +156,7 @@ def test_the_board_changes_only_after_a_refresh(page: Page):
 def test_the_board_says_when_it_was_last_refreshed(page: Page):
     assert page.refreshed()["refreshed_at"] == "2026-12-12T10:00:00Z"
 
-    page.time = replace_minute(page.time, 1)
+    page.time = page.time.replace(minute=1)
 
     assert page.read()["refreshed_at"] == "2026-12-12T10:00:00Z"
     assert page.refreshed()["refreshed_at"] == "2026-12-12T10:01:00Z"
@@ -164,7 +171,7 @@ def test_an_unreachable_repo_keeps_its_cards_and_is_marked(page: Page):
     page.github.down_repos = {OTHER}
     page.github.add(DEMO, make_issue(4))
     page.github.add(OTHER, replace(page.github.issues[(OTHER, 2)], state="closed"))
-    page.time = replace_minute(page.time, 1)
+    page.time = page.time.replace(minute=1)
     board = page.refreshed()
 
     assert reachable(board) == {DEMO: True, OTHER: False}
@@ -197,19 +204,27 @@ def test_a_repo_that_fails_half_way_through_its_refresh_keeps_all_its_cards(page
     assert board["columns"]["queued"][0]["blockers"] == [5]
 
 
+def test_a_bug_while_refreshing_is_raised_not_shown_as_an_outage(page: Page):
+    def broken(repo: str, label: str, state: str = "open") -> list[Issue]:
+        raise TypeError("a bug, not the network")
+
+    page.github.list_issues = broken  # type: ignore[method-assign]
+
+    with pytest.raises(TypeError):
+        page.board.refresh()
+
+    assert reachable(page.read()) == {DEMO: True, OTHER: True}
+
+
 def test_with_github_down_the_refresh_time_stays_at_the_last_success(page: Page):
     page.refreshed()
     page.github.down = True
-    page.time = replace_minute(page.time, 5)
+    page.time = page.time.replace(minute=5)
 
     board = page.refreshed()
 
     assert reachable(board) == {DEMO: False, OTHER: False}
     assert board["refreshed_at"] == "2026-12-12T10:00:00Z"
-
-
-def replace_minute(time: datetime, minute: int) -> datetime:
-    return time.replace(minute=minute)
 
 
 def test_a_watcher_pass_refreshes_the_board_through_its_hook(page: Page, tmp_path: Path):

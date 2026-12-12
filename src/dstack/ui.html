@@ -304,7 +304,10 @@
       var list = column.querySelector("ul");
       list.replaceChildren();
       cards.forEach(function (card) { list.appendChild(renderCard(card)); });
-      if (!cards.length) list.appendChild(element("li", "empty", EMPTY[name]));
+      if (!cards.length) {
+        var empty = board.refreshed_at ? EMPTY[name] : "Waiting for the first refresh.";
+        list.appendChild(element("li", "empty", empty));
+      }
       column.querySelector(".count").textContent = cards.length ? cards.length : "";
     });
   }
@@ -322,15 +325,17 @@
         if (!response.ok) throw new Error("status " + response.status);
         return response.json();
       })
-      .then(function (received) {
-        board = received;
-        render();
-        notice.hidden = true;
-      })
-      .catch(function () {
-        notice.hidden = false;
-        if (!board) summary.textContent = "no data yet";
-      })
+      .then(
+        function (received) {
+          board = received;
+          notice.hidden = true;
+          render(); // outside the failure branch: a drawing bug is not a lost watcher
+        },
+        function () {
+          notice.hidden = false;
+          if (!board) summary.textContent = "no data yet";
+        }
+      )
       .finally(function () {
         setTimeout(poll, POLL_MS);
       });
