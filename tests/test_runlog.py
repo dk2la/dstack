@@ -354,15 +354,7 @@ def test_an_implement_session_that_reports_anything_but_done_failed_the_run():
 
 @pytest.mark.parametrize("live", [False, True])
 def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bool):
-    late_call = {
-        "type": "assistant",
-        "session_id": "s",
-        "message": {
-            "content": [
-                {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "tdd"}}
-            ]
-        },
-    }
+    late_call = call("t1", "Skill", {"skill": "tdd"})
     diagram = parse_log(
         events(session_result("s", {"status": "done", "summary": ""}), late_call), live=live
     )
@@ -454,11 +446,13 @@ def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
             call("t9", "Bash", {"command": "in a sub-agent never seen"}, parent="lost"),
             call("t10", "Agent", {"description": "Search"}, parent="t2"),
             call("t11", "Bash", {"command": "in the sub-agent's sub-agent"}, parent="t10"),
+            # A skill's call id is not a sub-agent: nothing runs "inside" it.
+            call("t12", "Bash", {"command": "under a skill's call id"}, parent="t7"),
         )
     )
 
     assert commands(diagram) == {
-        "implement": ["Bash: in a sub-agent never seen"],
+        "implement": ["Bash: in a sub-agent never seen", "Bash: under a skill's call id"],
         "implement-1": ["Bash: in the main session"],
         "implement-2": ["Bash: in the sub-agent"],
         "implement-3": ["Bash: in the sub-agent's skill"],
@@ -481,6 +475,8 @@ def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
         # A command of several lines is still one line.
         ("Bash", {"command": "cd /work &&\n  uv run\tpytest"}, "Bash: cd /work && uv run pytest"),
         ("Bash", {"command": "echo " + "x" * 500}, "Bash: echo " + "x" * 154 + "…"),
+        # An overlong tool name is cut the same way.
+        ("mcp__" + "x" * 500, {}, "mcp__" + "x" * 74 + "…"),
         # Nothing worth a summary: the tool's name alone.
         ("StructuredOutput", {"status": "done"}, "StructuredOutput"),
         ("Bash", {"command": "   "}, "Bash"),

@@ -61,6 +61,7 @@ class _Stage:
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
+        self.agents: dict[str, Node] = {}  # the sub-agent each call started
         self.latest_skill: dict[str | None, Node] = {}  # per context
 
 
@@ -142,7 +143,7 @@ class _Run:
         context = parent if isinstance(parent, str) else None
         # The caller is the skill last triggered where the call was made; before any
         # skill, it is the sub-agent the call was made in, or the session itself.
-        caller = stage.latest_skill.get(context) or stage.by_call.get(context or "", stage.root)
+        caller = stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
         kind: Kind
         if name == SKILL_TOOL:
             kind, label = "skill", arguments.get("skill")
@@ -160,6 +161,8 @@ class _Run:
         self.arrows.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
+            if kind == "agent":
+                stage.agents[call_id] = node
         if kind == "skill":
             stage.latest_skill[context] = node
 
@@ -232,15 +235,18 @@ class _Run:
 
 def _command(tool: str, arguments: dict[str, Any]) -> str:
     """One short line for a command: the tool's name and what it was pointed at."""
-    tool = _one_line(tool)[:LABEL_LIMIT]
+    tool = _cut(_one_line(tool), LABEL_LIMIT)
     for key in SUMMARY_ARGUMENTS:
         value = arguments.get(key)
         summary = _one_line(value) if isinstance(value, str) else ""
         if summary:
-            if len(summary) > COMMAND_LIMIT:
-                summary = summary[: COMMAND_LIMIT - 1] + "…"
-            return f"{tool}: {summary}"
+            return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
     return tool
+
+
+def _cut(text: str, limit: int) -> str:
+    """`text` in at most `limit` characters, the cut marked with an ellipsis."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _one_line(text: str) -> str:

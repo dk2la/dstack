@@ -491,6 +491,12 @@
   }
 
   // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
+  // What a node is, in words: its kind and label, and its status when asked for.
+  function caption(node, withStatus) {
+    var text = (KINDS[node.kind] || node.kind) + ": " + node.label;
+    return withStatus ? text + " (" + (STAGE_STATUS[node.status] || node.status) + ")" : text;
+  }
+
   function drawDiagram(run, onOpen) {
     var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
     var columns = stages.map(function (stage) {
@@ -540,7 +546,7 @@
         var group = svg("g", {
           "class": "node " + node.kind + " s-" + node.status,
           tabindex: 0, role: "button", "aria-pressed": "false",
-          "aria-label": kind + ": " + node.label + " (" + shown + "), show its commands"
+          "aria-label": caption(node, true) + ", show its commands"
         });
         group.addEventListener("click", function () { onOpen(node, group); });
         group.addEventListener("keydown", function (event) {
@@ -548,7 +554,7 @@
           event.preventDefault();
           onOpen(node, group);
         });
-        group.appendChild(svg("title", {}, kind + ": " + node.label + " (" + shown + ")"));
+        group.appendChild(svg("title", {}, caption(node, true)));
         group.appendChild(svg("rect", {
           x: x, y: y, width: boxWidth, height: NODE_H, rx: node.kind === "skill" ? NODE_H / 2 : 5
         }));
@@ -576,19 +582,20 @@
   }
 
   // The commands one node ran, in order: each is one line the server already wrote.
-  function listCommands(node) {
+  // Fills `title`, the only part announced to a screen reader, with the node's caption
+  // and how many commands there are, and returns what goes under it.
+  function listCommands(node, title) {
     var commands = Array.isArray(node.commands) ? node.commands : [];
-    var title = element("h3", "", (KINDS[node.kind] || node.kind) + ": " + node.label);
+    title.replaceChildren(caption(node, false), element("span", "count",
+      !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
     if (!commands.length) {
-      return [title, element("p", "muted", "No commands were recorded for this node.")];
+      return element("p", "muted", "No commands were recorded for this node.");
     }
-    title.appendChild(element("span", "count",
-      commands.length + (commands.length === 1 ? " command" : " commands")));
     var list = element("ol");
     commands.forEach(function (command) {
       list.appendChild(element("li")).appendChild(element("code", "", command));
     });
-    return [title, list];
+    return list;
   }
 
   function showRun(run, name) {
@@ -612,8 +619,9 @@
     }
     var commands = element("section");
     commands.id = "node-commands";
-    commands.setAttribute("aria-live", "polite");
-    commands.appendChild(element("p", "muted", "Open a node to see the commands it ran."));
+    var title = element("h3");
+    title.setAttribute("aria-live", "polite");
+    commands.append(title, element("p", "muted", "Open a node to see the commands it ran."));
     var opened = null;
     var diagram = drawDiagram(run, function (node, box) {
       if (opened) {
@@ -623,7 +631,7 @@
       opened = box;
       box.classList.add("open");
       box.setAttribute("aria-pressed", "true");
-      commands.replaceChildren.apply(commands, listCommands(node));
+      title.nextSibling.replaceWith(listCommands(node, title));
       commands.scrollIntoView({ block: "nearest" });
     });
     runBody.replaceChildren(diagram, commands);
