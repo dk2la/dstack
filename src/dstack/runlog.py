@@ -38,18 +38,50 @@ def parse_log(data: bytes, *, live: bool = False) -> Diagram:
     ended, a stage that never started was skipped, and a stage or node still waiting for
     its result was interrupted and is shown as failed.
     """
-    run = _Run()
-    for line in data.split(b"\n"):
+    reader = LogReader()
+    reader.feed(data)
+    return reader.diagram(live=live)
+
+
+class LogReader:
+    """Reads one run's log a piece at a time, so following a growing log stays cheap.
+
+    Give `feed` the bytes that follow the ones it has consumed; `diagram` is the run as
+    far as it has been read, the same one `parse_log` gives for the whole log.
+    """
+
+    def __init__(self) -> None:
+        self._run = _Run()
+
+    def feed(self, data: bytes) -> int:
+        """Read the complete lines of `data`; how many bytes that was.
+
+        A last line still being written is left for the next read: `data` must then start
+        with it again. A last line that is a whole event lacking only its line end is read.
+        """
+        end = data.rfind(b"\n") + 1
+        for line in data[:end].split(b"\n"):
+            self._line(line)
+        if self._line(data[end:]):
+            end = len(data)
+        return end
+
+    def _line(self, line: bytes) -> bool:
+        """Read one line; whether it held an event."""
         line = line.strip()
-        if not line.startswith(b"{"):
-            continue
+        if not (line.startswith(b"{") and line.endswith(b"}")):
+            return False
         try:
             event = json.loads(line)
-        except (ValueError, RecursionError):  # not JSON, not text, or a last line cut short
-            continue
-        if isinstance(event, dict):
-            run.read(event)
-    return run.diagram(live)
+        except (ValueError, RecursionError):  # not JSON, not text, or a line cut short
+            return False
+        if not isinstance(event, dict):
+            return False
+        self._run.read(event)
+        return True
+
+    def diagram(self, *, live: bool = False) -> Diagram:
+        return self._run.diagram(live)
 
 
 class _Stage:
@@ -63,6 +95,7 @@ class _Stage:
         self.by_call: dict[str, Node] = {}  # the node each call created
         self.agents: dict[str, Node] = {}  # the sub-agent each call started
         self.latest_skill: dict[str | None, Node] = {}  # per context
+        self.active: Node | None = None  # the node that last received a command
 
 
 def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
@@ -152,6 +185,7 @@ class _Run:
         else:
             if isinstance(name, str) and name.strip():
                 caller["commands"].append(_command(name, arguments))
+                stage.active = caller
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
@@ -183,30 +217,44 @@ class _Run:
                 node["status"] = status
 
     def diagram(self, live: bool) -> Diagram:
+        """The run as read so far. What `live` decides is worked out for this diagram
+        only, so a log can be read on after a diagram of it was asked for."""
+        stages: list[dict[str, Any]] = []
+        nodes: list[Node] = []
+        active: dict[str, str] | None = None
         for stage in self.stages:
             if stage.status in ("done", "failed"):
                 # A call logged after its session's result ended with the session.
                 self._end(stage, stage.status)
-            elif not live and stage.status == "running":
-                self._end(stage, "failed")
-            elif not live and stage.status == "pending":
-                self._set(stage, "skipped")
-        return {
-            "outcome": self._outcome(live),
-            "stages": [
+            status = stage.status
+            if not live and status == "running":
+                status = "failed"  # interrupted
+            elif not live and status == "pending":
+                status = "skipped"
+            for node in stage.nodes:
+                waiting = node is stage.root or node["status"] == "running"
+                shown: Status = status if waiting else node["status"]
+                nodes.append({**node, "status": shown, "commands": list(node["commands"])})
+            if status == "running" and stage.active is not None:
+                active = {"node": stage.active["id"], "command": stage.active["commands"][-1]}
+            stages.append(
                 {
                     "name": stage.name,
-                    "status": stage.status,
+                    "status": status,
                     "root": stage.root["id"],
                     "duration_ms": stage.duration_ms,
                 }
-                for stage in self.stages
-            ],
-            "nodes": [node for stage in self.stages for node in stage.nodes],
-            "arrows": self.arrows,
+            )
+        return {
+            "outcome": self._outcome(live, [stage["status"] for stage in stages]),
+            "stages": stages,
+            # The node at work in the stage still running, and what it is doing now.
+            "active": active,
+            "nodes": nodes,
+            "arrows": list(self.arrows),
         }
 
-    def _outcome(self, live: bool) -> str:
+    def _outcome(self, live: bool, statuses: list[str]) -> str:
         """How the run ended, as far as its log can tell: what followed the sessions
         (the pull request, its checks, the merge) is not in the log.
 
@@ -216,7 +264,6 @@ class _Run:
         """
         if live:
             return "running"
-        statuses = [stage.status for stage in self.stages]
         if "failed" in statuses:
             return "failed"
         if "done" not in statuses:
