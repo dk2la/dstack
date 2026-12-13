@@ -282,3 +282,113 @@ def test_a_server_without_a_runs_folder_finds_no_run(page: Page):
         assert refused.value.code == 404
     finally:
         server.close()
+
+
+def test_a_log_that_grows_between_two_requests_returns_the_longer_diagram(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    recording = (RECORDED / "implement-review-fix.log").read_bytes()
+    lines = recording.splitlines(keepends=True)
+    run_id = page.log(DEMO, 7, "20261212-100000", "empty")
+    log = page.runs / run_id
+    page.board.refresh()
+    seen = []
+
+    for upto in (8, 20, len(lines)):
+        log.write_bytes(b"".join(lines[:upto]))
+        seen.append(page.run(run_id))
+
+    assert len(seen[0]["nodes"]) < len(seen[1]["nodes"]) < len(seen[2]["nodes"])
+    page.github.set_state(DEMO, 7, "agent-done")
+    page.board.refresh()
+    whole = page.log(DEMO, 8, "20261212-110000", "implement-review-fix")
+    grown, at_once = page.run(run_id), page.run(whole)
+    assert [grown[key] for key in ("outcome", "stages", "nodes", "arrows")] == [
+        at_once[key] for key in ("outcome", "stages", "nodes", "arrows")
+    ]
+
+
+def test_a_line_half_written_when_the_run_was_asked_for_is_read_once_it_is_whole(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    recording = (RECORDED / "interrupted.log").read_bytes()
+    run_id = page.log(DEMO, 7, "20261212-100000", "empty")
+    log = page.runs / run_id
+    page.board.refresh()
+
+    log.write_bytes(recording[:-40])
+    before = page.run(run_id)
+    log.write_bytes(recording)
+    after = page.run(run_id)
+
+    assert page.run(run_id) == after  # asking again reads nothing twice
+    assert sum(len(node["commands"]) for node in after["nodes"]) == 1 + sum(
+        len(node["commands"]) for node in before["nodes"]
+    )
+
+
+def test_a_log_that_was_replaced_by_a_shorter_one_is_read_from_its_start(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000", "implement-review-fix")
+    assert statuses(page.run(run_id))["fix"] == "done"
+
+    (page.runs / run_id).write_bytes((RECORDED / "implement-only.log").read_bytes())
+
+    assert statuses(page.run(run_id)) == {"implement": "done", "review": "skipped", "fix": "skipped"}
+
+
+def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    active = next(node for node in run["nodes"] if node["id"] == run["active"]["node"])
+    assert active["kind"] == "agent"
+    assert run["active"]["command"] == active["commands"][-1] == "Bash: ls"
+
+
+def test_a_run_that_is_not_live_has_no_active_node(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-failed",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
+    page.board.refresh()
+
+    assert page.run(run_id)["active"] is None
+
+
+def test_a_working_card_carries_the_stage_its_run_has_got_to_and_when_it_started(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    recording = (RECORDED / "implement-review.log").read_bytes()
+    run_id = page.log(DEMO, 7, "20261212-100000", "empty")
+    (page.runs / run_id).write_bytes(b"".join(recording.splitlines(keepends=True)[:8]))
+
+    [card] = page.cards("working")
+
+    assert card["run_id"] == run_id
+    assert card["stage"] == "implement"
+    assert card["started_at"] == page.run(run_id)["started_at"]
+    (page.runs / run_id).write_bytes(recording)
+    assert page.cards("working")[0]["stage"] == "review"
+
+
+def test_a_card_without_a_run_has_no_stage_and_no_start_time(page: Page):
+    page.github.add(DEMO, make_issue(7))
+
+    [card] = page.cards("queued")
+
+    assert (card["run_id"], card["stage"], card["started_at"]) == (None, None, None)
+
+
+def test_a_card_whose_run_log_holds_nothing_yet_has_no_stage(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "empty")
+
+    [card] = page.cards("working")
+
+    assert (card["run_id"], card["stage"]) == (run_id, None)
+    assert card["started_at"]
+
+
+def test_a_finished_card_carries_the_last_stage_its_run_reached(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-done",)))
+    page.log(DEMO, 7, "20261212-100000", "implement-review")
+
+    assert page.cards("done")[0]["stage"] == "review"

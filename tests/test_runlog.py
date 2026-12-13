@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from dstack.runlog import parse_log
+from dstack.runlog import LogReader, parse_log
 
 RECORDED = Path(__file__).parent / "fixtures" / "logs"
 
@@ -506,3 +506,96 @@ def test_a_log_cut_anywhere_only_ever_loses_the_last_commands():
     for end in range(0, len(whole), 97):
         for node, ran in commands(parse_log(whole[:end], live=True)).items():
             assert ran == full[node][: len(ran)]
+
+
+def read_in_pieces(data: bytes, size: int, *, live: bool = False) -> dict[str, Any]:
+    """The diagram of a log that reached the reader `size` bytes at a time."""
+    reader, consumed = LogReader(), 0
+    for end in [*range(size, len(data), size), len(data)]:
+        consumed += reader.feed(data[consumed:end])
+        reader.diagram(live=live)  # looking at a run does not change what is read next
+    return reader.diagram(live=live)
+
+
+RECORDINGS = sorted(path.stem for path in RECORDED.glob("*.log"))
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("size", [1, 7, 100, 4096])
+@pytest.mark.parametrize("name", RECORDINGS)
+def test_reading_a_log_in_pieces_gives_the_diagram_of_reading_it_at_once(
+    name: str, size: int, live: bool
+):
+    data = recorded(name)
+
+    assert read_in_pieces(data, size, live=live) == parse_log(data, live=live)
+
+
+def test_a_last_line_still_being_written_is_left_for_the_next_read():
+    first = events(call("t1", "Bash", {"command": "ls"})) + b"\n"
+    second = events(call("t2", "Bash", {"command": "pwd"})) + b"\n"
+    reader = LogReader()
+
+    consumed = reader.feed(first + second[:20])
+
+    assert consumed == len(first)
+    assert commands(reader.diagram(live=True)) == {"implement": ["Bash: ls"]}
+    reader.feed(second)
+    assert commands(reader.diagram(live=True)) == {"implement": ["Bash: ls", "Bash: pwd"]}
+
+
+def test_a_last_event_lacking_only_its_line_end_is_read_once():
+    data = events(call("t1", "Bash", {"command": "ls"})) + b"\n"
+    reader = LogReader()
+
+    consumed = reader.feed(data.rstrip(b"\n"))
+    consumed += reader.feed(data[consumed:])
+
+    assert consumed == len(data)
+    assert commands(reader.diagram()) == {"implement": ["Bash: ls"]}
+
+
+def test_a_diagram_asked_for_while_the_run_was_not_live_does_not_end_the_run():
+    reader = LogReader()
+    reader.feed(recorded("interrupted"))
+
+    assert stages(reader.diagram(live=False))["implement"] == "failed"
+    assert stages(reader.diagram(live=True))["implement"] == "running"
+
+
+def test_the_active_node_is_the_last_one_to_receive_a_command_in_the_running_stage():
+    diagram = parse_log(
+        events(
+            call("t1", "Bash", {"command": "git status"}),
+            call("t2", "Skill", {"skill": "tdd"}),
+            call("t3", "Agent", {"description": "Explore"}),
+            call("t4", "Read", {"file_path": "/work/a.py"}, parent="t3"),
+            call("t5", "Bash", {"command": "uv run pytest"}),
+        ),
+        live=True,
+    )
+
+    assert diagram["active"] == {"node": "implement-1", "command": "Bash: uv run pytest"}
+
+
+def test_a_running_stage_whose_nodes_ran_nothing_yet_has_no_active_node():
+    diagram = parse_log(events(call("t1", "Skill", {"skill": "tdd"})), live=True)
+
+    assert stages(diagram)["implement"] == "running"
+    assert diagram["active"] is None
+
+
+def test_the_active_node_moves_to_the_stage_that_is_running():
+    command = {**call("t1", "Bash", {"command": "uv run pytest"}), "session_id": "fix-session"}
+    data = recorded("implement-review") + events(command)
+
+    assert parse_log(data, live=True)["active"] == {"node": "fix", "command": "Bash: uv run pytest"}
+
+
+@pytest.mark.parametrize("name", RECORDINGS)
+def test_a_run_that_has_ended_has_no_active_node(name: str):
+    assert parse_log(recorded(name), live=False)["active"] is None
+
+
+def test_a_live_run_between_two_sessions_has_no_active_node():
+    assert parse_log(recorded("implement-review"), live=True)["active"] is None

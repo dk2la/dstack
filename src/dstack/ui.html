@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>dstack</title>
+<link rel="icon" href="data:,">
 <style>
   /* Colours are defined once, here. Each status has exactly one colour. */
   :root {
@@ -115,6 +116,10 @@
   .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
   .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
   .card .pr { display: inline-block; margin-top: 3px; font-size: 13px; color: var(--muted); }
+  .card .progress { margin-top: 3px; font-size: 13px; color: var(--status-working); }
+  .card .progress .stage { font-weight: 600; }
+  .card .progress .stage + .elapsed::before { content: " · "; }
+  .elapsed { font-variant-numeric: tabular-nums; }
   .card { cursor: pointer; }
   .card:hover { border-color: var(--muted); }
   .card .open-run {
@@ -166,6 +171,7 @@
   #diagram .node { cursor: pointer; outline: none; }
   #diagram .node:hover rect, #diagram .node:focus-visible rect { stroke-width: 2.5; }
   #diagram .node.open rect { stroke-width: 2.5; fill: var(--bg); }
+  #diagram .node.active.open rect { fill: var(--status-working); }
   /* The commands of the node that was opened, under the diagram. */
   #node-commands { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
   #node-commands h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
@@ -202,6 +208,26 @@
   #diagram .node circle { fill: var(--status); }
   #diagram .node.s-pending rect, #diagram .node.s-skipped rect { stroke-dasharray: 4 3; }
   #diagram .node.s-pending .label, #diagram .node.s-skipped .label { fill: var(--muted); }
+  /* The node at work: the accent colour, a gentle pulse, and what it is doing now. */
+  #diagram .node.active { --status: var(--status-working); }
+  #diagram .node.active rect {
+    stroke-width: 2.5;
+    fill: var(--status-working);
+    fill-opacity: 0.14;
+    animation: pulse 2s ease-in-out infinite;
+  }
+  #diagram .node .doing {
+    fill: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+  @keyframes pulse {
+    50% { stroke-opacity: 0.3; }
+  }
+  /* Reduced motion: the same highlight, standing still. */
+  @media (prefers-reduced-motion: reduce) {
+    #diagram .node.active rect { animation: none; }
+  }
   footer { padding: 0 24px 24px; }
   #legend { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; }
   #legend li { display: flex; align-items: center; gap: 7px; }
@@ -325,6 +351,22 @@
     return " (" + Math.round(seconds / 3600) + " h ago)";
   }
 
+  // Time since `stamp`, kept current by `tick`: the page works it out, not the server.
+  function elapsed(stamp) {
+    var shown = element("span", "elapsed");
+    shown.dataset.since = stamp;
+    return shown;
+  }
+
+  function tick() {
+    Array.prototype.forEach.call(document.querySelectorAll(".elapsed"), function (shown) {
+      var seconds = Math.round((Date.now() - new Date(shown.dataset.since)) / 1000);
+      shown.textContent = isNaN(seconds) ? "" : duration(Math.max(0, seconds));
+    });
+  }
+
+  setInterval(tick, 1000);
+
   function renderFilter(repos) {
     var names = repos.map(function (repo) { return repo.name; });
     // A saved choice for a repo that is no longer watched shows everything,
@@ -356,12 +398,18 @@
     return anchor;
   }
 
-  function renderCard(card) {
+  function renderCard(card, column) {
     var item = element("li", "card");
     var isPr = card.kind === "pull_request";
     item.appendChild(element("span", "repo", card.repo + (isPr ? " PR #" : " #") + card.number));
     item.appendChild(link("title", card.title, card.url));
     if (card.note) item.appendChild(element("div", "note", card.note));
+    // A card being worked says how far its run has got and for how long it has run.
+    if (column === "working" && (card.stage || card.started_at)) {
+      var progress = item.appendChild(element("div", "progress"));
+      if (card.stage) progress.appendChild(element("span", "stage", card.stage));
+      if (card.started_at) progress.appendChild(elapsed(card.started_at));
+    }
     // A pull request's card already links to it; an issue's card adds the link.
     if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));
     // The whole card opens its run; the button is the same thing for the keyboard.
@@ -403,13 +451,14 @@
       });
       var list = column.querySelector("ul");
       list.replaceChildren();
-      cards.forEach(function (card) { list.appendChild(renderCard(card)); });
+      cards.forEach(function (card) { list.appendChild(renderCard(card, name)); });
       if (!cards.length) {
         var empty = board.refreshed_at ? EMPTY[name] : "Waiting for the first refresh.";
         list.appendChild(element("li", "empty", empty));
       }
       column.querySelector(".count").textContent = cards.length ? cards.length : "";
     });
+    tick();
   }
 
   // ---- The run panel: one run's flow diagram, opened from a card. ----
@@ -419,8 +468,10 @@
   // The SVG namespace, taken from the browser so the page spells out no address.
   var SVG = new DOMParser().parseFromString("<svg></svg>", "text/html").body.firstChild.namespaceURI;
   var RUN_HASH = "#run=";
+  var RUN_POLL_MS = 2000; // how often a live run's diagram is asked for again
   var STAGE_W = 300, STAGE_GAP = 24, STAGE_HEAD = 58;
-  var NODE_H = 40, ROW_H = 52, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
+  var NODE_H = 40, NODE_GAP = 12, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
+  var DOING_H = 18; // what the active node grows by, for its "doing now" line
   var OUTCOMES = {
     done: ["done", "Done"],
     failed: ["failed", "Failed"],
@@ -440,7 +491,10 @@
   var runTitle = document.getElementById("run-title");
   var runMeta = document.getElementById("run-meta");
   var runBody = document.getElementById("run-body");
-  var asked = 0; // counts requests, so a slow answer for a closed panel is dropped
+  var asked = 0; // counts openings, so a slow answer for a closed panel is dropped
+  var runTimer = null; // the next look at a live run
+  var runText = ""; // the run on screen, as it was received
+  var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
 
   function cardName(card) {
     var kind = card.kind === "pull_request" ? " PR #" : " #";
@@ -503,9 +557,17 @@
       var own = nodes.filter(function (node) { return node.stage === stage.name; });
       return placeStage(stage, own, arrows);
     });
-    var rows = Math.max.apply(null, [1].concat(columns.map(function (c) { return c.length; })));
+    // Only a live run has a node at work.
+    var active = run.live && run.active ? run.active : null;
+    var doing = active && typeof active.command === "string" ? active.command : "";
+    function heightOf(node) {
+      return NODE_H + (active && active.node === node.id && doing ? DOING_H : 0);
+    }
+    var tallest = Math.max.apply(null, [NODE_H + NODE_GAP].concat(columns.map(function (column) {
+      return column.reduce(function (sum, entry) { return sum + heightOf(entry.node) + NODE_GAP; }, 0);
+    })));
     var width = stages.length * STAGE_W + Math.max(0, stages.length - 1) * STAGE_GAP;
-    var height = STAGE_HEAD + rows * ROW_H + PAD;
+    var height = STAGE_HEAD + tallest + PAD;
     var drawing = svg("svg", {
       id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
       role: "group", "aria-label": "Flow diagram of the run"
@@ -535,18 +597,23 @@
       column.appendChild(svg("text", { "class": "stage-status", x: left + PAD, y: 42 }, status));
       drawing.appendChild(column);
 
-      columns[index].forEach(function (entry, row) {
+      var y = STAGE_HEAD;
+      columns[index].forEach(function (entry) {
         var node = entry.node;
         var x = left + PAD + Math.min(entry.depth, MAX_INDENTS) * INDENT;
-        var y = STAGE_HEAD + row * ROW_H;
         var boxWidth = left + STAGE_W - PAD - x;
+        var boxHeight = heightOf(node);
         var kind = KINDS[node.kind] || node.kind;
-        var shown = STAGE_STATUS[node.status] || node.status;
-        at[node.id] = { x: x, y: y };
+        var isActive = active && active.node === node.id;
+        // A skill counts as done once it is loaded, though the work under it goes on.
+        var shown = isActive ? "at work" : STAGE_STATUS[node.status] || node.status;
+        var said = caption(node, true) + (isActive && doing ? ", doing now: " + doing : "");
+        at[node.id] = { x: x, y: y, height: boxHeight };
         var group = svg("g", {
-          "class": "node " + node.kind + " s-" + node.status,
+          "class": "node " + node.kind + " s-" + node.status + (isActive ? " active" : ""),
+          "data-node": node.id,
           tabindex: 0, role: "button", "aria-pressed": "false",
-          "aria-label": caption(node, true) + ", show its commands"
+          "aria-label": said + ", show its commands"
         });
         group.addEventListener("click", function () { onOpen(node, group); });
         group.addEventListener("keydown", function (event) {
@@ -554,15 +621,20 @@
           event.preventDefault();
           onOpen(node, group);
         });
-        group.appendChild(svg("title", {}, caption(node, true)));
+        group.appendChild(svg("title", {}, said));
         group.appendChild(svg("rect", {
-          x: x, y: y, width: boxWidth, height: NODE_H, rx: node.kind === "skill" ? NODE_H / 2 : 5
+          x: x, y: y, width: boxWidth, height: boxHeight, rx: node.kind === "skill" ? NODE_H / 2 : 5
         }));
         group.appendChild(svg("circle", { cx: x + 14, cy: y + NODE_H / 2, r: 4 }));
         group.appendChild(svg("text", { "class": "kind", x: x + 26, y: y + 15 }, kind + " · " + shown));
         group.appendChild(svg("text", { "class": "label", x: x + 26, y: y + 31 },
           clip(node.label, boxWidth - 36, 6.6)));
+        if (isActive && doing) {
+          group.appendChild(svg("text", { "class": "doing", x: x + 26, y: y + NODE_H + 7 },
+            clip(doing, boxWidth - 36, 6.7)));
+        }
         boxes.push(group);
+        y += boxHeight + NODE_GAP;
       });
     });
 
@@ -574,7 +646,7 @@
       var middle = to.y + NODE_H / 2;
       drawing.appendChild(svg("path", {
         "class": "arrow", "marker-end": "url(#arrowhead)",
-        d: "M" + down + " " + (from.y + NODE_H) + " V" + middle + " H" + (to.x - 1)
+        d: "M" + down + " " + (from.y + from.height) + " V" + middle + " H" + (to.x - 1)
       }));
     });
     boxes.forEach(function (box) { drawing.appendChild(box); });
@@ -612,6 +684,8 @@
     }
     if (typeof run.duration_seconds === "number") {
       runMeta.appendChild(element("span", "", "took " + duration(run.duration_seconds)));
+    } else if (run.live && run.started_at) {
+      runMeta.appendChild(element("span", "", "running for ")).appendChild(elapsed(run.started_at));
     }
     var started = new Date(run.started_at);
     if (!isNaN(started)) {
@@ -623,18 +697,38 @@
     title.setAttribute("aria-live", "polite");
     commands.append(title, element("p", "muted", "Open a node to see the commands it ran."));
     var opened = null;
-    var diagram = drawDiagram(run, function (node, box) {
+    function open(node, box) {
       if (opened) {
         opened.classList.remove("open");
         opened.setAttribute("aria-pressed", "false");
       }
       opened = box;
+      openNode = node.id;
       box.classList.add("open");
       box.setAttribute("aria-pressed", "true");
       title.nextSibling.replaceWith(listCommands(node, title));
+    }
+    var diagram = drawDiagram(run, function (node, box) {
+      open(node, box);
       commands.scrollIntoView({ block: "nearest" });
     });
+    // A live run is drawn again as it grows: the reader stays where they were, with
+    // the same node open and the same node under the keyboard.
+    var scrolled = [runBody.scrollLeft, runBody.scrollTop];
+    var focused = runBody.contains(document.activeElement)
+      ? document.activeElement.getAttribute("data-node") : null;
     runBody.replaceChildren(diagram, commands);
+    (run.nodes || []).forEach(function (node) {
+      if (node.id !== openNode && node.id !== focused) return;
+      Array.prototype.forEach.call(diagram.querySelectorAll(".node"), function (box) {
+        if (box.getAttribute("data-node") !== node.id) return;
+        if (node.id === openNode) open(node, box);
+        if (node.id === focused) box.focus({ preventScroll: true });
+      });
+    });
+    runBody.scrollLeft = scrolled[0];
+    runBody.scrollTop = scrolled[1];
+    tick();
   }
 
   function say(text) {
@@ -654,6 +748,9 @@
   // Open the panel on a run. A card with no run opens it too, and says so.
   function openRun(runId, name, withoutRun) {
     var request = ++asked;
+    clearTimeout(runTimer);
+    runText = "";
+    openNode = null;
     runTitle.textContent = name || "Run";
     if (!panel.open) panel.showModal();
     if (!runId) {
@@ -663,20 +760,38 @@
     }
     setRunHash(runId);
     say("Loading the run…");
+    loadRun(runId, name, request);
+  }
+
+  // Ask for the run and draw it; while it is live, ask again every RUN_POLL_MS.
+  // A run that has ended is asked for once: its diagram no longer changes.
+  function loadRun(runId, name, request) {
+    function again() {
+      runTimer = setTimeout(function () { loadRun(runId, name, request); }, RUN_POLL_MS);
+    }
     fetch("/api/runs/" + encodeURI(runId), { cache: "no-store" })
       .then(function (response) {
         if (response.status === 404) return null;
         if (!response.ok) throw new Error("status " + response.status);
-        return response.json();
+        return response.text();
       })
       .then(
-        function (run) {
+        function (text) {
           if (request !== asked) return;
-          if (run) showRun(run, name);
-          else say("This run was not found: its log is no longer in the runs folder.");
+          if (text === null) {
+            say("This run was not found: its log is no longer in the runs folder.");
+            return;
+          }
+          var run = JSON.parse(text);
+          if (text !== runText) showRun(run, name); // nothing new: nothing redrawn
+          runText = text;
+          if (run.live) again();
         },
         function () {
-          if (request === asked) say("Watcher not reachable: the run could not be loaded.");
+          if (request !== asked) return;
+          // A live run already on screen stays there, and is asked for again.
+          if (runText) again();
+          else say("Watcher not reachable: the run could not be loaded.");
         }
       );
   }
@@ -687,6 +802,7 @@
   });
   panel.addEventListener("close", function () {
     asked += 1;
+    clearTimeout(runTimer);
     setRunHash("");
   });
 

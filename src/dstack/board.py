@@ -21,7 +21,7 @@ from dstack.github import (
     PullRequest,
     closed_issues,
 )
-from dstack.runs import latest_runs
+from dstack.runs import Runs, current_stage
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -37,6 +37,7 @@ class Group(IntEnum):
 
 
 Card = dict[str, Any]
+_Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
 
 
@@ -62,7 +63,8 @@ class Board:
     ) -> None:
         self._config = config
         self._github = github
-        self._runs_dir = runs_dir  # where the run logs are; without it no card has a run
+        # Where the run logs are; without it no card has a run.
+        self._runs = Runs(runs_dir) if runs_dir else None
         self._now = now
         self._repos = list(config.repos)
         self._cards: dict[str, dict[str, list[_Placed]]] = {}
@@ -120,17 +122,23 @@ class Board:
             return next((pr for pr in found if pr.head == current), found[0] if found else None)
 
         # A card opens the latest run of its issue, when a log of one exists.
-        runs = latest_runs(self._runs_dir, repo) if self._runs_dir else {}
+        runs = self._runs.latest(repo) if self._runs else {}
 
-        def card(issue: Issue, **shown: Any) -> _Placed:
-            return _card(repo, issue, run_id=runs.get(issue.number), **shown)
+        def run_of(issue: Issue, live: bool = False) -> _Run | None:
+            """The issue's latest run: its id, the stage it has got to, when it started."""
+            run_id = runs.get(issue.number)
+            run = self._runs.read(run_id, live=live) if self._runs and run_id else None
+            return (run["id"], current_stage(run), run["started_at"]) if run else None
+
+        def card(issue: Issue, live: bool = False, **shown: Any) -> _Placed:
+            return _card(repo, issue, run=run_of(issue, live), **shown)
 
         # The note is the one `dstack status` prints beside the issue.
         queued = [
             card(issue, note=queue_note(issue, self._config.allowlist, resolved), pr=own_pr(issue))
             for issue in issues(READY)
         ]
-        working = [card(issue, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+        working = [card(issue, live=True, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
 
         release = github.find_pr(repo, integration, self._config.release_branch)
         releasing = closed_issues(release.body) if release else set()
@@ -145,7 +153,7 @@ class Board:
             if pr := own_pr(issue):
                 note = f"left open by the failed run of #{issue.number}"
                 order = (Group.FAILED_RUN, pr.created_at, pr.number)
-                needs_you.append(_pr_card(repo, pr, note, order, run_id=runs.get(issue.number)))
+                needs_you.append(_pr_card(repo, pr, note, order, run=run_of(issue)))
         needs_you += [
             card(issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
             for issue in issues(NEEDS_INFO)
@@ -191,24 +199,24 @@ def _card(
     note: str = "",
     pr: PullRequest | None = None,
     order: tuple[Any, ...] | None = None,
-    run_id: str | None = None,
+    run: _Run | None = None,
 ) -> _Placed:
     """An issue's card, oldest first unless `order` says otherwise.
 
     It links to the issue, and to `pr` when the issue has one.
     """
-    card = _face(repo, "issue", issue, pr, issue.author, note, run_id)
+    card = _face(repo, "issue", issue, pr, issue.author, note, run)
     return order or (issue.created_at,), card
 
 
 def _pr_card(
-    repo: str, pr: PullRequest, note: str, order: tuple[Any, ...], run_id: str | None = None
+    repo: str, pr: PullRequest, note: str, order: tuple[Any, ...], run: _Run | None = None
 ) -> _Placed:
     """A pull request's own card: its number, title and link are the pull request's.
 
     Its run, if it has one, is the run that opened it.
     """
-    return order, _face(repo, "pull_request", pr, pr, "", note, run_id)
+    return order, _face(repo, "pull_request", pr, pr, "", note, run)
 
 
 def _face(
@@ -218,9 +226,10 @@ def _face(
     pr: PullRequest | None,
     author: str,
     note: str,
-    run_id: str | None,
+    run: _Run | None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
+    run_id, stage, started_at = run or (None, None, None)
     return {
         "repo": repo,
         "kind": kind,
@@ -231,5 +240,8 @@ def _face(
         "author": author,
         "note": note,
         "created_at": of.created_at,
+        # The card's run, when it has one. The page works out the elapsed time itself.
         "run_id": run_id,
+        "stage": stage,
+        "started_at": started_at,
     }

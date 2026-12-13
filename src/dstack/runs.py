@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from dstack.runlog import parse_log
+from dstack.runlog import Diagram, LogReader
 
 # A run is one log file, `<runs folder>/<repo folder>/issue-<number>-<start>.log`, and its
 # id is the last two parts of that path. Each attempt at an issue writes a new file.
@@ -46,33 +47,72 @@ def latest_runs(runs_dir: Path, repo: str) -> dict[int, str]:
     return {issue: f"{folder}/{name}" for issue, (_, name) in latest.items()}
 
 
-def read_run(runs_dir: Path, run_id: str, *, live: bool = False) -> dict[str, Any] | None:
-    """The run with this id and its diagram, or None when the id names no run.
+def current_stage(diagram: Diagram) -> str | None:
+    """The stage a run has got to: the last one that started, if any did."""
+    started = [
+        stage["name"]
+        for stage in diagram.get("stages", ())
+        if stage["status"] not in ("pending", "skipped")
+    ]
+    return started[-1] if started else None
 
-    Only a log file directly inside a repo folder of the runs folder is a run: an id
-    cannot reach any other file, inside the runs folder or outside it.
+
+class Runs:
+    """The runs in one runs folder, each log read only as far as it has grown.
+
+    Per log it keeps how many bytes it has consumed and the reader holding the diagram so
+    far, so following a live run costs what the run has written since the last look.
+    Nothing is kept on disk. Safe to ask from several threads at once.
     """
-    folder, _, name = run_id.partition("/")
-    parsed = _parse_name(name)
-    if parsed is None or not _FOLDER.fullmatch(folder) or folder in (".", ".."):
-        return None
-    path = runs_dir / folder / name
-    try:
-        if not path.is_file() or path.resolve().parent.parent != runs_dir.resolve():
+
+    def __init__(self, runs_dir: Path) -> None:
+        self._dir = runs_dir
+        self._lock = threading.Lock()
+        self._read: dict[Path, tuple[LogReader, int]] = {}  # per log: its reader, bytes consumed
+
+    def latest(self, repo: str) -> dict[int, str]:
+        """The id of the latest run of each issue of `repo` that has a log."""
+        return latest_runs(self._dir, repo)
+
+    def read(self, run_id: str, *, live: bool = False) -> dict[str, Any] | None:
+        """The run with this id and its diagram, or None when the id names no run.
+
+        Only a log file directly inside a repo folder of the runs folder is a run: an id
+        cannot reach any other file, inside the runs folder or outside it.
+        """
+        folder, _, name = run_id.partition("/")
+        parsed = _parse_name(name)
+        if parsed is None or not _FOLDER.fullmatch(folder) or folder in (".", ".."):
             return None
-        data, ended = path.read_bytes(), path.stat().st_mtime
-    except OSError:
-        return None
-    issue, started = parsed
-    # The pipeline names the file in this machine's local time.
-    start = started.astimezone()
-    return {
-        "id": run_id,
-        "repo": folder.replace("--", "/", 1),
-        "issue": issue,
-        "started_at": start.isoformat(),
-        "live": live,
-        # An ended run took until its log was last written to.
-        "duration_seconds": None if live else max(0, round(ended - start.timestamp())),
-        **parse_log(data, live=live),
-    }
+        path = self._dir / folder / name
+        try:
+            if not path.is_file() or path.resolve().parent.parent != self._dir.resolve():
+                return None
+            diagram, ended = self._diagram(path, live), path.stat().st_mtime
+        except OSError:
+            return None
+        issue, started = parsed
+        # The pipeline names the file in this machine's local time.
+        start = started.astimezone()
+        return {
+            "id": run_id,
+            "repo": folder.replace("--", "/", 1),
+            "issue": issue,
+            "started_at": start.isoformat(),
+            "live": live,
+            # An ended run took until its log was last written to.
+            "duration_seconds": None if live else max(0, round(ended - start.timestamp())),
+            **diagram,
+        }
+
+    def _diagram(self, path: Path, live: bool) -> Diagram:
+        with self._lock:
+            reader, consumed = self._read.get(path, (LogReader(), 0))
+            with path.open("rb") as log:
+                if log.seek(0, 2) < consumed:  # not the log that was read: start over
+                    reader, consumed = LogReader(), 0
+                log.seek(consumed)
+                consumed += reader.feed(log.read())
+            self._read[path] = reader, consumed
+            return reader.diagram(live=live)
+
