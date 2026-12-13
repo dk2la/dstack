@@ -119,10 +119,16 @@ class UiServer:
         """A run and its diagram, or None when the id names no run."""
         if self._runs is None:
             return None
-        # A run is live while the board shows it as the run of an issue being worked.
+        return self._runs.read(run_id, live=run_id in self._live())
+
+    def _history(self) -> dict[str, Any]:
+        """Every past run, newest first."""
+        return {"runs": self._runs.history(self._live()) if self._runs else []}
+
+    def _live(self) -> set[str]:
+        """The runs still going: those the board shows as the run of an issue being worked."""
         columns = self._board.snapshot().get("columns") or {}
-        live = any(card.get("run_id") == run_id for card in columns.get("working", ()))
-        return self._runs.read(run_id, live=live)
+        return {card["run_id"] for card in columns.get("working", ()) if card.get("run_id")}
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         ui = self
@@ -136,6 +142,8 @@ class UiServer:
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
                     self._send_json(ui._board.snapshot())
+                elif route == "/api/history":
+                    self._send_json(ui._history())
                 elif route.startswith(RUN_ROUTE):
                     run = ui._run(unquote(route[len(RUN_ROUTE) :]))
                     if run is None:

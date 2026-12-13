@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,14 @@ def _parse_name(name: str) -> tuple[int, datetime] | None:
         return int(match[1]), datetime.strptime(match[2], "%Y%m%d-%H%M%S")
     except ValueError:  # digits that are not a date
         return None
+
+
+def _entries(folder: Path) -> list[Path]:
+    """What a folder holds, or nothing when it cannot be listed."""
+    try:
+        return list(folder.iterdir())
+    except OSError:
+        return []
 
 
 def latest_runs(runs_dir: Path, repo: str) -> dict[int, str]:
@@ -104,6 +113,27 @@ class Runs:
             "duration_seconds": None if live else max(0, round(ended - start.timestamp())),
             **diagram,
         }
+
+    def history(self, live: Collection[str] = ()) -> list[dict[str, Any]]:
+        """Every run found in the runs folder, newest first, and how each ended.
+
+        Each log is its own entry, so every attempt at an issue is listed. The runs
+        whose ids are in `live` are still going. Nothing is asked of GitHub: a run is
+        listed whether or not its issue is still open.
+        """
+        found: list[tuple[datetime, str]] = []
+        for folder in _entries(self._dir):
+            if not _FOLDER.fullmatch(folder.name):
+                continue
+            for path in _entries(folder):
+                if (parsed := _parse_name(path.name)) is not None:
+                    found.append((parsed[1], f"{folder.name}/{path.name}"))
+        runs = (self.read(run_id, live=run_id in live) for _, run_id in sorted(found, reverse=True))
+        return [
+            {key: run[key] for key in ("id", "repo", "issue", "started_at", "outcome")}
+            for run in runs
+            if run is not None
+        ]
 
     def _diagram(self, path: Path, live: bool) -> Diagram:
         with self._lock:
