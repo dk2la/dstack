@@ -219,7 +219,12 @@ class _Run:
         if blocking:
             github.comment_pr(
                 self.repo, pr.number,
-                _findings("Blocking review findings left after the fix pass", blocking)
+                _findings(
+                    "Blocking review findings the implementing session left"
+                    if inside
+                    else "Blocking review findings left after the fix pass",
+                    blocking,
+                )
                 + (_findings("\n\nMinor findings", minor) if minor else ""),
             )  # fmt: skip
             raise _Failed("the review left blocking findings; see the pull request", pr)

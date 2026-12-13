@@ -275,7 +275,10 @@ class _Run:
             return "needs-info"
         if isinstance(reported, str) and reported != "done":
             return "failed"
-        for answer in (implement, fix):
+        # An implement session's findings count only when it was the run's one session:
+        # with a separate review the pipeline does not read them.
+        alone = statuses[1] == "skipped"
+        for answer in ((implement, fix) if alone else (fix,)):
             left_blocking = answer.get("unresolved_blocking") if isinstance(answer, dict) else None
             if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
                 return "failed"

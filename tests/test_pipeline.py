@@ -117,6 +117,7 @@ def test_blocking_findings_the_implementing_session_left_keep_the_pr_open(world:
     assert pr.state == "open"
     assert "Crashes on empty table" in pr.comments[-1]
     assert "Rename helper" in pr.comments[-1]
+    assert "fix pass" not in pr.comments[-1]
     assert world.github.labels(7) == ("agent-failed",)
     assert pr.url in world.github.comments[7][-1]
     assert world.agent.phases() == ["implement"]
@@ -149,6 +150,7 @@ def test_a_separate_review_leaves_the_implementing_session_as_it_was(separate: W
     separate.run()
 
     implement = separate.agent.session("implement")
+    assert implement.prompt.endswith("it becomes the pull request description.")
     assert "sub-agent" not in implement.prompt
     assert "unresolved" not in implement.prompt
     assert set(implement.schema["properties"]) == {"status", "summary", "questions"}
