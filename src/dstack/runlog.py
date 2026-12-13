@@ -259,8 +259,9 @@ class _Run:
         (the pull request, its checks, the merge) is not in the log.
 
         The sessions' answers are read the way the pipeline reads them: an implement
-        session that did not finish, or a fix session that left blocking findings,
-        failed the run even though every session ended well.
+        session that did not finish, or an implement session (when it reviewed its own
+        change) or fix session that left blocking findings, failed the run even though
+        every session ended well.
         """
         if live:
             return "running"
@@ -274,9 +275,13 @@ class _Run:
             return "needs-info"
         if isinstance(reported, str) and reported != "done":
             return "failed"
-        left_blocking = fix.get("unresolved_blocking") if isinstance(fix, dict) else None
-        if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
-            return "failed"
+        # An implement session's findings count only when it was the run's one session:
+        # with a separate review the pipeline does not read them.
+        alone = statuses[1] == "skipped"
+        for answer in ((implement, fix) if alone else (fix,)):
+            left_blocking = answer.get("unresolved_blocking") if isinstance(answer, dict) else None
+            if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
+                return "failed"
         return "done"
 
 

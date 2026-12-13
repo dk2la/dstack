@@ -76,6 +76,24 @@ CASES: list[tuple[str, bool, dict[str, str], list[Any], list[Any], str]] = [
         "running",
     ),
     (
+        # The one session reviewed its own change and left a blocking finding.
+        "inside-blocking",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*IMPLEMENT_NODES, root("review", "skipped"), root("fix", "skipped")],
+        IMPLEMENT_ARROWS,
+        "failed",
+    ),
+    (
+        # The one session reviewed its own change and left only a minor finding.
+        "inside-minor",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*IMPLEMENT_NODES, root("review", "skipped"), root("fix", "skipped")],
+        IMPLEMENT_ARROWS,
+        "done",
+    ),
+    (
         "implement-review",
         False,
         {"implement": "done", "review": "done", "fix": "skipped"},
@@ -344,6 +362,20 @@ def test_a_fix_session_that_leaves_blocking_findings_failed_the_run(
 
     assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
     assert diagram["outcome"] == outcome
+
+
+def test_findings_in_an_implement_answer_do_not_count_when_a_separate_review_followed():
+    diagram = parse_log(
+        events(
+            session_result(
+                "s-implement",
+                {"status": "done", "summary": "", "questions": "", "unresolved_blocking": ["a bug"]},
+            ),
+            session_result("s-review", {"blocking": [], "minor": []}),
+        )
+    )
+
+    assert diagram["outcome"] == "done"
 
 
 def test_an_implement_session_that_reports_anything_but_done_failed_the_run():

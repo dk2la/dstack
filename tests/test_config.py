@@ -19,6 +19,7 @@ def test_missing_file_gives_plan_defaults(tmp_path: Path):
         release_branch="master",
         implement_skill="mattpocock-skills:implement",
         review_skill="mattpocock-skills:code-review",
+        review="inside",
     )
 
 
@@ -69,4 +70,28 @@ def test_wrong_type_is_rejected(tmp_path: Path):
     path.write_text('poll_interval_seconds = "fast"\n')
 
     with pytest.raises(ConfigError, match="poll_interval_seconds"):
+        load_config(path)
+
+
+def test_the_review_can_be_moved_to_a_separate_session(tmp_path: Path):
+    path = tmp_path / "dstack.toml"
+    path.write_text('review = "separate"\n')
+
+    assert load_config(path).review == "separate"
+
+
+@pytest.mark.parametrize("value", ['"outside"', '""', '"Inside"'])
+def test_an_unknown_place_for_the_review_is_rejected(tmp_path: Path, value: str):
+    path = tmp_path / "dstack.toml"
+    path.write_text(f"review = {value}\n")
+
+    with pytest.raises(ConfigError, match='review must be "inside" or "separate"'):
+        load_config(path)
+
+
+def test_a_review_setting_that_is_not_a_string_is_rejected(tmp_path: Path):
+    path = tmp_path / "dstack.toml"
+    path.write_text("review = true\n")
+
+    with pytest.raises(ConfigError, match="review must be a string"):
         load_config(path)
