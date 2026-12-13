@@ -43,7 +43,7 @@ The page is a board with four columns across every watched repo:
   3. open `needs-info` issues.
 - **Done**: every open `agent-done` issue. It leaves the column when its release is merged and the issue closes.
 
-Each card shows its repo and title and links to GitHub: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+Each card shows its repo and title and links to GitHub. A Working card also shows the stage its run has got to (implement, review or fix) and how long the run has been going. The links are: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
 Clicking a card opens a large panel with the flow diagram of the issue's latest run, read from its log in `runs/`:
 
@@ -51,9 +51,19 @@ Clicking a card opens a large panel with the flow diagram of the issue's latest 
 - one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
 - arrows meaning "this triggered that", also from a sub-agent to what it started itself;
 - every node coloured by its status, and above the diagram how the run ended and how long it took;
-- under the diagram, the commands of the node you open (click it, or focus it and press Enter or Space): every other tool call it made, in order, one line each with the tool's name and what it was pointed at (the shell command, the file path, the search pattern). A command belongs to the skill last triggered where it ran (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. A node with no recorded commands says so, as does a sub-agent whose inner work the log does not hold.
+- under the diagram, the commands of the node you open (click it, or focus it and press Enter or Space): every other tool call it made, in order, one line each with the tool's name and what it was pointed at (the shell command, the file path, the search pattern). A command belongs to the skill last triggered where it ran (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. A sub-agent's own tool calls are in the log, so a sub-agent lists its commands like any other node. A node with no recorded commands says so.
+
+A run that is still going is followed live: the panel reads the log again every 2 seconds, the node at work pulses and shows one "doing now" line with its latest command, and the heading counts how long the run has been going. The node at work is the last one to have run a command in the stage that is running. If your system asks for reduced motion, the pulse is a static highlight. Once the run ends the panel stops asking.
 
 A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the diagram that could be read; a stage that never reported a result in a run that is over is shown as failed. Close the panel (the button, Esc or a click outside it) to return to the board where you left it. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly.
+
+**History**, next to **Board** in the header, lists every run found in `runs/`, newest first: how it ended (done, needs info, failed, running or unknown), its repo and issue, and when it started. It is built from the log files alone, so it includes runs of issues that are now closed and runs made before the page existed. Each attempt at an issue is its own entry and opens the same panel with its own diagram. When an issue was tried more than once, the panel has a picker for its attempts; a card opens the latest. The Project filter applies to History too. A failed run that left no pull request is on no column of the board, so History is where to find it.
+
+| Data | Source | Refresh |
+|---|---|---|
+| Diagram and "doing now" line | Local run logs | Every 2 seconds while the run is live |
+| History | Local run logs | Every 5 seconds |
+| Issue and pull request states, and the stage on a card | GitHub, through the watcher | The 60-second poll |
 
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 

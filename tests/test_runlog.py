@@ -599,3 +599,54 @@ def test_a_run_that_has_ended_has_no_active_node(name: str):
 
 def test_a_live_run_between_two_sessions_has_no_active_node():
     assert parse_log(recorded("implement-review"), live=True)["active"] is None
+
+
+# ---- Real runs: logs the agent runner wrote, cut down to what the parser reads. ----
+# `real-run` is a whole run of three sessions; `real-usage-limit` is a run whose first
+# session was refused at once. Tool inputs are shortened and tool results dropped.
+
+REAL_RUN_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+    ("implement-2", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-3", "agent", "Standards review of issue 17", "done"),
+    ("implement-4", "agent", "Spec review of issue 17", "done"),
+    ("review", "session", "review", "done"),
+    ("review-1", "agent", "Standards review of diff", "done"),
+    ("review-2", "agent", "Spec review of diff", "done"),
+    ("fix", "session", "fix", "done"),
+]
+
+
+def test_a_real_run_gives_its_diagram():
+    diagram = parse_log(recorded("real-run"))
+
+    assert diagram["outcome"] == "done"
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert nodes(diagram) == REAL_RUN_NODES
+    assert arrows(diagram) == [
+        ("implement", "implement-1"),
+        ("implement-1", "implement-2"),
+        ("implement-2", "implement-3"),
+        ("implement-2", "implement-4"),
+        ("review", "review-1"),
+        ("review", "review-2"),
+    ]
+
+
+def test_a_real_log_records_the_commands_run_inside_a_sub_agent():
+    """The spec's open question: the saved logs hold a sub-agent's own tool calls,
+    each naming the call that started the sub-agent, so a sub-agent has commands."""
+    diagram = parse_log(recorded("real-run"))
+
+    ran = {node["id"]: len(node["commands"]) for node in diagram["nodes"] if node["kind"] == "agent"}
+    assert ran == {"implement-3": 4, "implement-4": 5, "review-1": 6, "review-2": 7}
+    assert commands(diagram)["implement-4"][1] == "Bash: git diff HEAD~1...HEAD"
+
+
+def test_a_real_run_refused_at_its_first_request_failed_without_any_work():
+    diagram = parse_log(recorded("real-usage-limit"))
+
+    assert diagram["outcome"] == "failed"
+    assert stages(diagram) == {"implement": "failed", "review": "skipped", "fix": "skipped"}
+    assert nodes(diagram) == [root("implement", "failed"), root("review", "skipped"), root("fix", "skipped")]
