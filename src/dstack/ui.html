@@ -495,6 +495,7 @@
   var runTimer = null; // the next look at a live run
   var runText = ""; // the run on screen, as it was received
   var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
+  var shownRun = null; // the run in the panel: its id, the name it was opened under, whether it is live
 
   function cardName(card) {
     var kind = card.kind === "pull_request" ? " PR #" : " #";
@@ -671,6 +672,7 @@
   }
 
   function showRun(run, name) {
+    shownRun = { id: run.id, name: name, live: !!run.live };
     runTitle.textContent = name || run.repo + " #" + run.issue;
     var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
     var badge = element("span", "outcome");
@@ -732,6 +734,7 @@
   }
 
   function say(text) {
+    shownRun = null;
     runMeta.replaceChildren();
     runBody.replaceChildren(element("p", "muted", text));
   }
@@ -827,6 +830,16 @@
     render();
   });
 
+  // A run opened before the board knew it was being worked was drawn as ended and is
+  // not being asked for again. Once the board shows it in Working, follow it.
+  function followIfStarted() {
+    if (!shownRun || shownRun.live || !panel.open) return;
+    var working = ((board && board.columns) || {}).working || [];
+    if (!working.some(function (card) { return card.run_id === shownRun.id; })) return;
+    clearTimeout(runTimer);
+    loadRun(shownRun.id, shownRun.name, asked);
+  }
+
   // A failed poll only raises the notice: whatever was rendered last stays on screen.
   function poll() {
     fetch("/api/board", { cache: "no-store" })
@@ -839,6 +852,7 @@
           board = received;
           notice.hidden = true;
           render(); // outside the failure branch: a drawing bug is not a lost watcher
+          followIfStarted();
         },
         function () {
           notice.hidden = false;
