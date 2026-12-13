@@ -11,6 +11,7 @@ from pathlib import Path
 import tomlkit
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
+REVIEW_MODES = ("inside", "separate")
 
 
 class ConfigError(Exception):
@@ -27,6 +28,7 @@ class Config:
     release_branch: str = "master"
     implement_skill: str = "mattpocock-skills:implement"
     review_skill: str = "mattpocock-skills:code-review"
+    review: str = "inside"  # where the review happens: one of REVIEW_MODES
 
 
 def project_root() -> Path:
@@ -76,6 +78,9 @@ def load_config(path: Path) -> Config:
     for repo in data.get("repos", []):
         if not REPO_PATTERN.match(repo):
             raise ConfigError(f"{path}: {repo!r} is not an owner/repo name")
+    review = data.get("review", defaults.review)
+    if review not in REVIEW_MODES:
+        raise ConfigError(f'{path}: review must be "inside" or "separate", not {review!r}')
     return Config(**data)
 
 

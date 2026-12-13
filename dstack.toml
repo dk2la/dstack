@@ -21,3 +21,8 @@ release_branch = "master"
 # Skills the headless Claude sessions are started with.
 implement_skill = "mattpocock-skills:implement"
 review_skill = "mattpocock-skills:code-review"
+
+# Where the review happens. "inside": one session per issue, which reviews its own
+# change, fixes what it finds and reports what is left. "separate": a fresh session
+# reviews the change with `review_skill`, and another fixes what it found.
+review = "inside"

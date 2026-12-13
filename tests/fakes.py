@@ -182,8 +182,22 @@ class FakeWorkspace:
         self.active.clear()
 
 
-def done(summary: str = "Implemented it.") -> AgentRun:
-    return AgentRun(ok=True, output={"status": "done", "summary": summary, "questions": ""})
+def done(
+    summary: str = "Implemented it.",
+    blocking: list[str] | None = None,
+    minor: list[str] | None = None,
+) -> AgentRun:
+    """A finished implement session; the findings are what its own review left."""
+    return AgentRun(
+        ok=True,
+        output={
+            "status": "done",
+            "summary": summary,
+            "questions": "",
+            "unresolved_blocking": blocking or [],
+            "unresolved_minor": minor or [],
+        },
+    )
 
 
 def findings(blocking: list[str] | None = None, minor: list[str] | None = None) -> AgentRun:
@@ -219,7 +233,7 @@ class FakeAgent:
             phase, answer = "review", self.review
         else:
             phase, answer = "fix", self.fix
-        self.sessions.append(Session(phase, prompt, cwd, timeout_seconds, log_path))
+        self.sessions.append(Session(phase, prompt, cwd, timeout_seconds, log_path, schema))
         if self.clock:
             self.clock.now += self.minutes_per_session * 60
         return answer
@@ -241,6 +255,7 @@ class Session:
     cwd: Path
     timeout_seconds: float
     log_path: Path
+    schema: dict[str, Any]
 
 
 class FakeClock:

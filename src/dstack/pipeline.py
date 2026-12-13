@@ -1,4 +1,8 @@
-"""One issue, start to finish: implement, review, fix, merge, report."""
+"""One issue, start to finish: implement, review, fix, merge, report.
+
+Where the review happens is the `review` setting: inside the implementing session, or
+in a separate session followed by a fix session.
+"""
 
 from __future__ import annotations
 
@@ -23,6 +27,16 @@ IMPLEMENT_SCHEMA: dict[str, Any] = {
         "questions": {"type": "string"},
     },
     "required": ["status", "summary", "questions"],
+}
+# The implement session's result when it also reviews its own change (`review = "inside"`).
+IMPLEMENT_AND_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        **IMPLEMENT_SCHEMA["properties"],
+        "unresolved_blocking": {"type": "array", "items": {"type": "string"}},
+        "unresolved_minor": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": [*IMPLEMENT_SCHEMA["required"], "unresolved_blocking", "unresolved_minor"],
 }
 REVIEW_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -164,7 +178,10 @@ class _Run:
         github.set_state(self.repo, number, IN_PROGRESS)
         worktree = self.worktree = workspace.create_worktree(self.repo, self.branch, self.base)
 
-        implemented = self._session(self._implement_prompt(), IMPLEMENT_SCHEMA).output
+        inside = self.p.config.review == "inside"
+        implemented = self._session(
+            self._implement_prompt(), IMPLEMENT_AND_REVIEW_SCHEMA if inside else IMPLEMENT_SCHEMA
+        ).output
         status = implemented.get("status")
         if status == "needs_info":
             questions = str(implemented.get("questions") or implemented.get("summary") or "")
@@ -181,12 +198,16 @@ class _Run:
         if workspace.commits_ahead(worktree, self.base) == 0:
             raise _Failed("the agent reported success but committed nothing")
 
-        review = self._session(self._review_prompt(), REVIEW_SCHEMA).output
-        blocking, minor = _strings(review.get("blocking")), _strings(review.get("minor"))
-        if blocking or minor:
-            fix = self._session(self._fix_prompt(blocking, minor), FIX_SCHEMA).output
-            blocking = _strings(fix.get("unresolved_blocking"))
-            minor = _strings(fix.get("unresolved_minor"))
+        if inside:
+            blocking = _strings(implemented.get("unresolved_blocking"))
+            minor = _strings(implemented.get("unresolved_minor"))
+        else:
+            review = self._session(self._review_prompt(), REVIEW_SCHEMA).output
+            blocking, minor = _strings(review.get("blocking")), _strings(review.get("minor"))
+            if blocking or minor:
+                fix = self._session(self._fix_prompt(blocking, minor), FIX_SCHEMA).output
+                blocking = _strings(fix.get("unresolved_blocking"))
+                minor = _strings(fix.get("unresolved_minor"))
 
         workspace.push(worktree, self.branch)
         pr = self.pr = github.find_pr(self.repo, self.branch, self.base) or github.create_pr(
@@ -345,7 +366,7 @@ f"Commits so far could not be pushed; they are kept on branch "
         return text
 
     def _implement_prompt(self) -> str:
-        return f"""/{self.p.config.implement_skill} Implement GitHub issue #{self.issue.number} of {self.repo}.
+        prompt = f"""/{self.p.config.implement_skill} Implement GitHub issue #{self.issue.number} of {self.repo}.
 
 <issue>
 {self._issue_text()}
@@ -358,6 +379,16 @@ You are running unattended; nobody can answer questions during this session.
 - If the issue is too vague to implement responsibly, change nothing and finish with status `needs_info`, putting your questions in `questions`.
 - If you cannot finish for another reason, finish with status `failed` and explain why in `summary`.
 - Otherwise finish with status `done` and a short `summary` of what you changed; it becomes the pull request description."""
+        if self.p.config.review != "inside":
+            return prompt
+        return f"""{prompt}
+
+No separate review follows this session, so review the finished change here, exactly once:
+
+- When the change is complete and committed, start one reviewing sub-agent, and only one, on the changes since `origin/{self.base}`. Give it the issue and ask for the findings that are real. This is the only review: do not run a review skill or other reviewers as well, and do not review a second time after fixing.
+- Sort every finding into blocking (the change must not be merged as it is: a bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss) or minor (worth noting, but fine to merge).
+- Fix the blocking findings, and the minor ones where the fix is cheap and safe. If a finding is wrong, leave the code alone and treat it as resolved. Run the project's tests and commit the fixes to this branch.
+- Finish by listing the findings that are still true of the code in `unresolved_blocking` and `unresolved_minor`, each one self-contained sentence naming the file and the problem. Return empty lists if nothing is left, and with any status other than `done`."""
 
     def _review_prompt(self) -> str:
         return f"""/{self.p.config.review_skill} Review the changes on branch `{self.branch}` since `origin/{self.base}`. They implement GitHub issue #{self.issue.number} of {self.repo}.

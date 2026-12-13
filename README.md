@@ -47,7 +47,7 @@ Each card shows its repo and title and links to GitHub. A Working card also show
 
 Clicking a card opens a large panel with the flow diagram of the issue's latest run, read from its log in `runs/`:
 
-- three columns for the pipeline's stages (implement, review, fix), each marked done, failed, running, not started or skipped. A finished run that needed no fix pass shows fix as skipped;
+- three columns for the pipeline's stages (implement, review, fix), each marked done, failed, running, not started or skipped. A run with one session per issue (the default, `review = "inside"`) shows review and fix as skipped; with `review = "separate"`, a finished run that needed no fix pass shows fix as skipped;
 - one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
 - arrows meaning "this triggered that", also from a sub-agent to what it started itself;
 - every node coloured by its status, and above the diagram how the run ended and how long it took;
@@ -106,7 +106,7 @@ issue-<n>-<slug> ──PR, merged by dstack──> develop ──rolling PR, mer
 
 1. A worktree on `issue-<n>-<slug>` is created from `develop`, in dstack's private clone.
 2. Claude implements the issue with the implement skill, in auto mode.
-3. A separate, fresh Claude session reviews the change with the review skill. If it finds anything, one more session fixes it and reports what is still unresolved.
+3. The same session reviews its finished change once, with one reviewing sub-agent, fixes what the review finds and reports what is still unresolved. One session per issue is the default (`review = "inside"`). With `review = "separate"`, a separate, fresh Claude session reviews the change with the review skill instead, and if it finds anything, one more session fixes it and reports what is still unresolved.
 4. The branch is pushed and a pull request into `develop` is opened.
 5. dstack merges it if no blocking finding is left and CI, if the repo has any, is green. Minor findings are merged anyway and recorded as a pull request comment. Otherwise the pull request stays open and the issue becomes `agent-failed`.
 6. The rolling `develop` → `master` pull request is created or updated. It lists the included issues as `Closes #N`, so merging it closes them. Only you merge it.
@@ -126,7 +126,8 @@ dstack never pushes or merges to `master`, and never touches your own checkouts.
 | `integration_branch` | `"develop"` | Agents branch from and merge into it |
 | `release_branch` | `"master"` | Target of the rolling release pull request |
 | `implement_skill` | `"mattpocock-skills:implement"` | Skill the implementing session starts with |
-| `review_skill` | `"mattpocock-skills:code-review"` | Skill the reviewing session starts with |
+| `review_skill` | `"mattpocock-skills:code-review"` | Skill the reviewing session starts with; used only when `review = "separate"` |
+| `review` | `"inside"` | Where the review happens. `"inside"`: one session per issue, which reviews its own change once, fixes what it finds and reports what is left. `"separate"`: a fresh review session, and a fix session when it finds anything. Any other value is an error |
 
 Environment variables: `DSTACK_HOME` moves the state directory (default `~/.dstack`); `DSTACK_ROOT` moves where `dstack.toml` and `runs/` are looked for (default: this repo).
 
