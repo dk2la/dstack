@@ -392,3 +392,15 @@ def test_a_finished_card_carries_the_last_stage_its_run_reached(page: Page):
     page.log(DEMO, 7, "20261212-100000", "implement-review")
 
     assert page.cards("done")[0]["stage"] == "review"
+
+
+def test_a_log_that_was_replaced_by_a_longer_one_is_read_from_its_start(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000", "implement-only")
+    assert statuses(page.run(run_id))["review"] == "skipped"
+    replacement = page.runs / "replacement"
+    replacement.write_bytes((RECORDED / "implement-review-fix.log").read_bytes())
+
+    os.replace(replacement, page.runs / run_id)
+
+    whole = page.run(page.log(DEMO, 8, "20261212-100000", "implement-review-fix"))
+    assert page.run(run_id)["nodes"] == whole["nodes"]

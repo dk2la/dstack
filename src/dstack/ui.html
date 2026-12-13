@@ -996,6 +996,16 @@
     });
   }
 
+  // A run opened before the board knew it was being worked was drawn as ended and is
+  // not being asked for again. Once the board shows it in Working, follow it.
+  function followIfStarted() {
+    if (!shownRun || shownRun.run.live || !panel.open) return;
+    var working = ((board && board.columns) || {}).working || [];
+    if (!working.some(function (card) { return card.run_id === shownRun.run.id; })) return;
+    clearTimeout(runTimer);
+    loadRun(shownRun.run.id, shownRun.name, asked);
+  }
+
   // A failed poll only raises the notice: whatever was rendered last stays on screen.
   function poll() {
     Promise.all([ask("/api/board"), ask("/api/history")])
@@ -1006,6 +1016,7 @@
           notice.hidden = true;
           render(); // outside the failure branch: a drawing bug is not a lost watcher
           renderAttempts();
+          followIfStarted();
         },
         function () {
           notice.hidden = false;

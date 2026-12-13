@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from collections.abc import Collection
@@ -77,7 +78,8 @@ class Runs:
     def __init__(self, runs_dir: Path) -> None:
         self._dir = runs_dir
         self._lock = threading.Lock()
-        self._read: dict[Path, tuple[LogReader, int]] = {}  # per log: its reader, bytes consumed
+        # Per log: its reader, the bytes consumed, and which file on disk that was.
+        self._read: dict[Path, tuple[LogReader, int, int]] = {}
 
     def latest(self, repo: str) -> dict[int, str]:
         """The id of the latest run of each issue of `repo` that has a log."""
@@ -137,12 +139,13 @@ class Runs:
 
     def _diagram(self, path: Path, live: bool) -> Diagram:
         with self._lock:
-            reader, consumed = self._read.get(path, (LogReader(), 0))
+            reader, consumed, file = self._read.get(path, (LogReader(), 0, None))
             with path.open("rb") as log:
-                if log.seek(0, 2) < consumed:  # not the log that was read: start over
-                    reader, consumed = LogReader(), 0
+                opened = os.fstat(log.fileno()).st_ino
+                if opened != file or log.seek(0, 2) < consumed:
+                    reader, consumed = LogReader(), 0  # not the log that was read: start over
                 log.seek(consumed)
                 consumed += reader.feed(log.read())
-            self._read[path] = reader, consumed
+            self._read[path] = reader, consumed, opened
             return reader.diagram(live=live)
 
