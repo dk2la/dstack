@@ -551,6 +551,10 @@
     var runs = ((past && past.runs) || []).filter(function (run) {
       return !active || run.repo === active;
     });
+    // Drawn again only when something changed, so a row keeps the keyboard's focus.
+    var drawn = JSON.stringify([runs, runs.map(function (run) { return runName(run, known); }), !!past]);
+    if (historyView.dataset.drawn === drawn) return;
+    historyView.dataset.drawn = drawn;
     historyView.replaceChildren();
     runs.forEach(function (run) {
       var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
@@ -625,6 +629,7 @@
   var runText = ""; // the run on screen, as it was received
   var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
   var shownRun = null; // the run in the panel and the name it was opened under
+  var picking = null; // whose attempts the picker offers: a repo, an issue, the attempt chosen
   var attemptPicker = document.getElementById("run-attempts");
 
   function cardName(card) {
@@ -804,8 +809,8 @@
   // The other attempts at the issue of the run in the panel, when it was tried more
   // than once. Drawn again only when the attempts changed, so an open list stays open.
   function renderAttempts() {
-    var attempts = shownRun ? attemptsAt(shownRun.run.repo, shownRun.run.issue) : [];
-    var listed = attempts.some(function (attempt) { return attempt.id === shownRun.run.id; });
+    var attempts = picking ? attemptsAt(picking.repo, picking.issue) : [];
+    var listed = attempts.some(function (attempt) { return attempt.id === picking.id; });
     var labels = attempts.map(function (attempt, index) {
       return "attempt " + (attempts.length - index) + " of " + attempts.length +
         (index ? "" : ", the latest") + " · " + startedAt(attempt.started_at) +
@@ -821,15 +826,17 @@
         attemptPicker.appendChild(element("option", "", labels[index])).value = attempt.id;
       });
     }
-    attemptPicker.value = shownRun.run.id;
+    attemptPicker.value = picking.id;
   }
 
   attemptPicker.addEventListener("change", function () {
-    if (shownRun) openRun(attemptPicker.value, shownRun.name);
+    // The picker stays while the chosen attempt loads, and if it cannot be loaded.
+    if (picking) openRun(attemptPicker.value, picking.name, "", picking);
   });
 
   function showRun(run, name) {
     shownRun = { run: run, name: name };
+    picking = { repo: run.repo, issue: run.issue, id: run.id, name: name };
     renderAttempts();
     runTitle.textContent = name || run.repo + " #" + run.issue;
     var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
@@ -893,7 +900,6 @@
 
   function say(text) {
     shownRun = null;
-    renderAttempts();
     runMeta.replaceChildren();
     runBody.replaceChildren(element("p", "muted", text));
   }
@@ -908,8 +914,11 @@
   }
 
   // Open the panel on a run. A card with no run opens it too, and says so.
-  function openRun(runId, name, withoutRun) {
+  // `sameIssue` is given when the run was chosen among an issue's attempts.
+  function openRun(runId, name, withoutRun, sameIssue) {
     var request = ++asked;
+    picking = sameIssue ? { repo: sameIssue.repo, issue: sameIssue.issue, id: runId, name: name } : null;
+    renderAttempts();
     clearTimeout(runTimer);
     runText = "";
     openNode = null;
@@ -1008,11 +1017,13 @@
 
   // A failed poll only raises the notice: whatever was rendered last stays on screen.
   function poll() {
-    Promise.all([ask("/api/board"), ask("/api/history")])
+    // History that could not be read keeps the last one: it must not cost the board its refresh.
+    var history = ask("/api/history").then(function (received) { past = received; }, function () {});
+    ask("/api/board")
+      .then(function (received) { return history.then(function () { return received; }); })
       .then(
         function (received) {
-          board = received[0];
-          past = received[1];
+          board = received;
           notice.hidden = true;
           render(); // outside the failure branch: a drawing bug is not a lost watcher
           renderAttempts();

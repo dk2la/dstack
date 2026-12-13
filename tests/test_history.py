@@ -131,3 +131,13 @@ def test_a_server_without_a_runs_folder_has_an_empty_history(page: Page):
             assert json.loads(response.read()) == {"runs": []}
     finally:
         server.close()
+
+
+def test_a_log_named_for_a_date_no_clock_can_place_does_not_cost_the_others_their_entries(
+    page: Page,
+):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    page.log(DEMO, 8, "00010101-000000")
+    page.log(DEMO, 9, "99991231-235959")
+
+    assert run_id in [run["id"] for run in history(page)]

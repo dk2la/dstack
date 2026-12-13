@@ -103,8 +103,11 @@ class Runs:
         except OSError:
             return None
         issue, started = parsed
-        # The pipeline names the file in this machine's local time.
-        start = started.astimezone()
+        try:
+            # The pipeline names the file in this machine's local time.
+            start = started.astimezone()
+        except (ValueError, OverflowError):  # a date no clock can place, so not a run's
+            return None
         return {
             "id": run_id,
             "repo": folder.replace("--", "/", 1),
