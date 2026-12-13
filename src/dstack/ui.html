@@ -34,6 +34,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     background: var(--bg);
@@ -79,6 +80,48 @@
     font-weight: 600;
   }
   #unreachable { margin: 0 0 14px; color: var(--status-failed); }
+  nav { display: flex; gap: 4px; }
+  nav button, #run-attempts {
+    font: inherit;
+    color: var(--muted);
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  nav button:hover { color: var(--text); }
+  nav button[aria-pressed="true"] { color: var(--text); background: var(--bg); border-color: var(--border); }
+  #run-attempts { color: var(--text); background: var(--bg); border-color: var(--border); cursor: default; }
+  /* History: one row per run, newest first. */
+  #history { max-width: 980px; }
+  #history .run {
+    display: grid;
+    grid-template-columns: 8.5em minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 4px 16px;
+    width: 100%;
+    padding: 8px 12px;
+    margin-bottom: 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  #history .run:hover, #history .run:focus-visible { border-color: var(--muted); }
+  #history .outcome { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  #history .outcome .dot { align-self: center; }
+  #history .issue { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  #history .name { font-weight: 600; }
+  #history .when { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  #history .empty { padding: 14px 12px; border: 1px dashed var(--border); border-radius: 6px; color: var(--muted); }
+  @media (max-width: 620px) {
+    #history .run { grid-template-columns: minmax(0, 1fr); }
+  }
   #board {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -242,6 +285,10 @@
 <body>
 <header>
   <h1>dstack</h1>
+  <nav aria-label="Views">
+    <button id="view-board" type="button" aria-pressed="true">Board</button>
+    <button id="view-history" type="button" aria-pressed="false">History</button>
+  </nav>
   <span class="muted" id="summary">connecting to the watcher…</span>
   <span class="spacer"></span>
   <label class="muted" for="project">Project</label>
@@ -268,6 +315,7 @@
       <ul></ul>
     </section>
   </div>
+  <ul id="history" hidden></ul>
 </main>
 <footer>
   <ul id="legend" aria-label="Status colours">
@@ -283,6 +331,7 @@
       <h3 id="run-title"></h3>
       <div id="run-meta" class="muted"></div>
     </div>
+    <select id="run-attempts" aria-label="Attempts at this issue" hidden></select>
     <button id="run-close" type="button">Close</button>
   </div>
   <div id="run-body"></div>
@@ -302,7 +351,12 @@
   var unreachable = document.getElementById("unreachable");
   var project = document.getElementById("project");
   var columns = document.querySelectorAll("#board .column");
+  var boardView = document.getElementById("board");
+  var historyView = document.getElementById("history");
+  var viewButtons = { board: document.getElementById("view-board"), history: document.getElementById("view-history") };
   var board = null; // the last board received; kept on screen when a poll fails
+  var past = null; // the last history received: every run, newest first
+  var view = "board";
 
   // The filter lives in this browser only: the server never hears about it.
   function savedProject() {
@@ -458,8 +512,87 @@
       }
       column.querySelector(".count").textContent = cards.length ? cards.length : "";
     });
+    renderHistory(active);
     tick();
   }
+
+  // ---- History: every run in the runs folder, newest first. ----
+
+  // The titles the board knows, by repo and issue: the logs themselves hold none.
+  function titles() {
+    var known = {};
+    Object.keys((board && board.columns) || {}).forEach(function (column) {
+      board.columns[column].forEach(function (card) {
+        if (card.kind === "issue") known[card.repo + "#" + card.number] = card.title;
+      });
+    });
+    return known;
+  }
+
+  // The attempts at one issue, newest first; the first is the latest.
+  function attemptsAt(repo, issue) {
+    return ((past && past.runs) || []).filter(function (run) {
+      return run.repo === repo && run.issue === issue;
+    });
+  }
+
+  function startedAt(stamp) {
+    var time = new Date(stamp);
+    return isNaN(time) ? "" : time.toLocaleString();
+  }
+
+  function runName(run, known) {
+    var title = known[run.repo + "#" + run.issue];
+    return run.repo + " #" + run.issue + (title ? " · " + title : "");
+  }
+
+  function renderHistory(active) {
+    var known = titles();
+    var runs = ((past && past.runs) || []).filter(function (run) {
+      return !active || run.repo === active;
+    });
+    // Drawn again only when something changed, so a row keeps the keyboard's focus.
+    var drawn = JSON.stringify([runs, runs.map(function (run) { return runName(run, known); }), !!past]);
+    if (historyView.dataset.drawn === drawn) return;
+    historyView.dataset.drawn = drawn;
+    historyView.replaceChildren();
+    runs.forEach(function (run) {
+      var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
+      var attempts = attemptsAt(run.repo, run.issue);
+      var row = element("button", "run");
+      row.type = "button";
+      var ended = row.appendChild(element("span", "outcome"));
+      ended.appendChild(element("span", "dot " + outcome[0]));
+      ended.appendChild(element("span", "", outcome[1]));
+      var about = row.appendChild(element("span"));
+      about.appendChild(element("span", "issue", run.repo + " #" + run.issue));
+      var title = known[run.repo + "#" + run.issue];
+      if (title) about.append(" ", element("span", "name", title));
+      var when = startedAt(run.started_at);
+      if (attempts.length > 1) {
+        when += " · attempt " + (attempts.length - attempts.indexOf(run)) + " of " + attempts.length;
+      }
+      row.appendChild(element("span", "when", when));
+      row.addEventListener("click", function () { openRun(run.id, runName(run, known)); });
+      historyView.appendChild(element("li")).appendChild(row);
+    });
+    if (!runs.length) {
+      historyView.appendChild(element("li", "empty", past ? "No runs yet." : "Loading the runs…"));
+    }
+  }
+
+  function showView(name) {
+    view = name;
+    boardView.hidden = view !== "board";
+    historyView.hidden = view !== "history";
+    Object.keys(viewButtons).forEach(function (key) {
+      viewButtons[key].setAttribute("aria-pressed", String(key === view));
+    });
+  }
+
+  Object.keys(viewButtons).forEach(function (key) {
+    viewButtons[key].addEventListener("click", function () { showView(key); });
+  });
 
   // ---- The run panel: one run's flow diagram, opened from a card. ----
   // It is a modal dialog laid over the board, so closing it leaves the board
@@ -495,7 +628,9 @@
   var runTimer = null; // the next look at a live run
   var runText = ""; // the run on screen, as it was received
   var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
-  var shownRun = null; // the run in the panel: its id, the name it was opened under, whether it is live
+  var shownRun = null; // the run in the panel and the name it was opened under
+  var picking = null; // whose attempts the picker offers: a repo, an issue, the attempt chosen
+  var attemptPicker = document.getElementById("run-attempts");
 
   function cardName(card) {
     var kind = card.kind === "pull_request" ? " PR #" : " #";
@@ -671,8 +806,38 @@
     return list;
   }
 
+  // The other attempts at the issue of the run in the panel, when it was tried more
+  // than once. Drawn again only when the attempts changed, so an open list stays open.
+  function renderAttempts() {
+    var attempts = picking ? attemptsAt(picking.repo, picking.issue) : [];
+    var listed = attempts.some(function (attempt) { return attempt.id === picking.id; });
+    var labels = attempts.map(function (attempt, index) {
+      return "attempt " + (attempts.length - index) + " of " + attempts.length +
+        (index ? "" : ", the latest") + " · " + startedAt(attempt.started_at) +
+        " · " + (OUTCOMES[attempt.outcome] || OUTCOMES.unknown)[1];
+    });
+    attemptPicker.hidden = attempts.length < 2 || !listed;
+    if (attemptPicker.hidden) return;
+    var drawn = attempts.map(function (attempt) { return attempt.id; }).concat(labels).join("\n");
+    if (attemptPicker.dataset.drawn !== drawn) {
+      attemptPicker.dataset.drawn = drawn;
+      attemptPicker.replaceChildren();
+      attempts.forEach(function (attempt, index) {
+        attemptPicker.appendChild(element("option", "", labels[index])).value = attempt.id;
+      });
+    }
+    attemptPicker.value = picking.id;
+  }
+
+  attemptPicker.addEventListener("change", function () {
+    // The picker stays while the chosen attempt loads, and if it cannot be loaded.
+    if (picking) openRun(attemptPicker.value, picking.name, "", picking);
+  });
+
   function showRun(run, name) {
-    shownRun = { id: run.id, name: name, live: !!run.live };
+    shownRun = { run: run, name: name };
+    picking = { repo: run.repo, issue: run.issue, id: run.id, name: name };
+    renderAttempts();
     runTitle.textContent = name || run.repo + " #" + run.issue;
     var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
     var badge = element("span", "outcome");
@@ -749,8 +914,11 @@
   }
 
   // Open the panel on a run. A card with no run opens it too, and says so.
-  function openRun(runId, name, withoutRun) {
+  // `sameIssue` is given when the run was chosen among an issue's attempts.
+  function openRun(runId, name, withoutRun, sameIssue) {
     var request = ++asked;
+    picking = sameIssue ? { repo: sameIssue.repo, issue: sameIssue.issue, id: runId, name: name } : null;
+    renderAttempts();
     clearTimeout(runTimer);
     runText = "";
     openNode = null;
@@ -830,28 +998,35 @@
     render();
   });
 
+  function ask(path) {
+    return fetch(path, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) throw new Error("status " + response.status);
+      return response.json();
+    });
+  }
+
   // A run opened before the board knew it was being worked was drawn as ended and is
   // not being asked for again. Once the board shows it in Working, follow it.
   function followIfStarted() {
-    if (!shownRun || shownRun.live || !panel.open) return;
+    if (!shownRun || shownRun.run.live || !panel.open) return;
     var working = ((board && board.columns) || {}).working || [];
-    if (!working.some(function (card) { return card.run_id === shownRun.id; })) return;
+    if (!working.some(function (card) { return card.run_id === shownRun.run.id; })) return;
     clearTimeout(runTimer);
-    loadRun(shownRun.id, shownRun.name, asked);
+    loadRun(shownRun.run.id, shownRun.name, asked);
   }
 
   // A failed poll only raises the notice: whatever was rendered last stays on screen.
   function poll() {
-    fetch("/api/board", { cache: "no-store" })
-      .then(function (response) {
-        if (!response.ok) throw new Error("status " + response.status);
-        return response.json();
-      })
+    // History that could not be read keeps the last one: it must not cost the board its refresh.
+    var history = ask("/api/history").then(function (received) { past = received; }, function () {});
+    ask("/api/board")
+      .then(function (received) { return history.then(function () { return received; }); })
       .then(
         function (received) {
           board = received;
           notice.hidden = true;
           render(); // outside the failure branch: a drawing bug is not a lost watcher
+          renderAttempts();
           followIfStarted();
         },
         function () {
