@@ -1,0 +1,5 @@
+{"type": "system", "subtype": "hook_started", "session_id": "5d674079-deac-4526-b02f-e076c8ac100d"}
+{"type": "system", "subtype": "hook_response", "session_id": "5d674079-deac-4526-b02f-e076c8ac100d"}
+{"type": "system", "subtype": "init", "session_id": "5d674079-deac-4526-b02f-e076c8ac100d", "model": "claude-fable-5-2"}
+{"type": "rate_limit_event", "session_id": "5d674079-deac-4526-b02f-e076c8ac100d"}
+{"type": "result", "subtype": "success", "session_id": "5d674079-deac-4526-b02f-e076c8ac100d", "is_error": true, "duration_ms": 594, "api_error": "usage_limit_reached"}
