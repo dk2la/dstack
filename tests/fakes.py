@@ -30,10 +30,15 @@ class FakePr:
     body: str
     state: str = "open"
     comments: list[str] = field(default_factory=list)
+    repo: str = "dk2la/demo"
+    created_at: str = "2026-02-01T00:00:00Z"
 
     @property
     def url(self) -> str:
-        return f"https://github.com/dk2la/demo/pull/{self.number}"
+        return f"https://github.com/{self.repo}/pull/{self.number}"
+
+    def record(self) -> PullRequest:
+        return PullRequest(self.number, self.url, self.body, self.title, self.created_at, self.head)
 
 
 class FakeGitHub:
@@ -43,6 +48,7 @@ class FakeGitHub:
         self.prs: list[FakePr] = []
         self.ci: CiResult = "none"
         self.down = False
+        self.down_repos: set[str] = set()
         self.stranger_comments: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
         for issue in issues:
@@ -59,12 +65,12 @@ class FakeGitHub:
         return next(pr for pr in self.prs if pr.head == head)
 
     # -- the GitHub interface ---------------------------------------------
-    def _check(self, name: str) -> None:
-        if self.down or name in self.fail_on:
+    def _check(self, name: str, repo: str = "") -> None:
+        if self.down or repo in self.down_repos or name in self.fail_on:
             raise GitHubError(f"{name}: network is unreachable")
 
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]:
-        self._check("list_issues")
+        self._check("list_issues", repo)
         return [
             issue
             for (owner, _), issue in self.issues.items()
@@ -72,7 +78,7 @@ class FakeGitHub:
         ]
 
     def get_issue(self, repo: str, number: int) -> Issue | None:
-        self._check("get_issue")
+        self._check("get_issue", repo)
         return self.issues.get((repo, number))
 
     def issue_comments(self, repo: str, number: int) -> list[tuple[str, str]]:
@@ -93,32 +99,38 @@ class FakeGitHub:
         self.comments.setdefault(number, []).append(body)
 
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None:
-        self._check("find_pr")
+        self._check("find_pr", repo)
         for pr in self.prs:
-            if (pr.head, pr.base, pr.state) == (head, base, "open"):
-                return PullRequest(pr.number, pr.url, pr.body)
+            if (pr.repo, pr.head, pr.base, pr.state) == (repo, head, base, "open"):
+                return pr.record()
         return None
+
+    def list_prs(self, repo: str, base: str) -> list[PullRequest]:
+        self._check("list_prs", repo)
+        return [
+            pr.record() for pr in self.prs if (pr.repo, pr.base, pr.state) == (repo, base, "open")
+        ]
 
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
         self._check("create_pr")
-        pr = FakePr(100 + len(self.prs), head, base, title, body)
+        pr = FakePr(100 + len(self.prs), head, base, title, body, repo=repo)
         self.prs.append(pr)
-        return PullRequest(pr.number, pr.url, body)
+        return pr.record()
 
-    def _pr(self, number: int) -> FakePr:
+    def pr_numbered(self, number: int) -> FakePr:
         return next(pr for pr in self.prs if pr.number == number)
 
     def edit_pr_body(self, repo: str, number: int, body: str) -> None:
         self._check("edit_pr_body")
-        self._pr(number).body = body
+        self.pr_numbered(number).body = body
 
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         self._check("comment_pr")
-        self._pr(number).comments.append(body)
+        self.pr_numbered(number).comments.append(body)
 
     def merge_pr(self, repo: str, number: int) -> None:
         self._check("merge_pr")
-        self._pr(number).state = "merged"
+        self.pr_numbered(number).state = "merged"
 
     def wait_for_ci(self, repo: str, number: int, timeout_seconds: float) -> CiResult:
         self._check("wait_for_ci")

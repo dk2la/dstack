@@ -9,7 +9,7 @@ A Python CLI (run with `uv`) living in the `dstack` home repo. It watches GitHub
 | Command | What it does |
 |---|---|
 | `dstack add owner/repo` | Registers the repo, clones it privately, creates missing labels and `develop`, tries to protect `master` |
-| `dstack watch` | Polls every 60s and works the queue; `--once` does a single pass |
+| `dstack watch` | Polls every 60s and works the queue; `--once` does a single pass; `--ui` also serves a local web page, `--port N` chooses its port |
 | `dstack status` | Read-only view of each repo's queue, running task and recent results |
 
 ## Which issues it picks up
@@ -72,7 +72,12 @@ dstack/
 │   ├── agent.py            # start headless Claude, timeout, log capture
 │   ├── pipeline.py         # one issue, start to finish
 │   ├── watcher.py          # poll loop, per-repo queue, lock file, crash recovery
-│   └── notify.py           # terminal line, macOS notification
+│   ├── notify.py           # terminal line, macOS notification
+│   ├── board.py            # the board snapshot, rebuilt once per watcher pass
+│   ├── runlog.py           # the log parser: one run log into a run diagram
+│   ├── runs.py             # runs: the log files in runs/, found and read by run id
+│   ├── ui.py               # the local page's read-only HTTP server (`watch --ui`)
+│   └── ui.html             # the page itself: one file, no build step
 └── tests/
 
 ~/.dstack/

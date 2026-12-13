@@ -1,0 +1,48 @@
+warning: something went to stderr
+
+[1, 2, 3]
+"just a string"
+42
+null
+{"no_type": true}
+{"type": ["assistant"], "subtype": {"a": 1}, "session_id": ["x"]}
+{"type": {"result": 1}}
+{"type": "telemetry", "payload": {"x": 1}, "session_id": "s-implement"}
+{"type": "assistant", "session_id": "s-implement"}
+{"type": "assistant", "message": "working", "session_id": "s-implement"}
+{"type": "assistant", "message": {"content": "plain"}, "session_id": "s-implement"}
+{"type": "assistant", "message": {"content": [null, "x", {"type": "tool_use"}, {"type": "tool_use", "id": 7, "name": ["Skill"], "input": "tdd"}]}, "session_id": "s-implement"}
+{"type": "user", "message": {"content": [{"type": "tool_result"}, {"type": "tool_result", "tool_use_id": "never-seen"}]}, "session_id": "s-implement"}
+{not json at all
+{"type": "system", "subtype": "hook_started", "hook_event": "SessionStart", "session_id": "s-implement"}
+{"type": "system", "subtype": "init", "session_id": "s-implement", "cwd": "/work", "model": "claude-fable-5-2"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Reading the issue."}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git status", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t1", "type": "tool_result", "content": "ok"}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 40, "session_id": "s-implement"}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Skill", "input": {"skill": "mattpocock-skills:tdd"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t2", "type": "tool_result", "content": "Launching skill: mattpocock-skills:tdd"}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/work/src/app.py"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t3", "type": "tool_result", "content": "ok"}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t4", "name": "Skill", "input": {"skill": "mattpocock-skills:code-review", "args": "Review the branch."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t4", "type": "tool_result", "content": "Launching skill"}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t5", "name": "Agent", "input": {"description": "Standards review of diff", "run_in_background": false, "prompt": "Do the work."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t6", "name": "Agent", "input": {"description": "Spec review of diff", "run_in_background": false, "prompt": "Do the work.", "subagent_type": "general-purpose"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t7", "name": "Bash", "input": {"command": "git diff develop", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "t5", "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t7", "type": "tool_result", "content": "diff"}]}, "parent_tool_use_id": "t5", "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t8", "name": "Bash", "input": {"command": "gh issue view 7", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "t6", "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t8", "type": "tool_result", "content": "title"}]}, "parent_tool_use_id": "t6", "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t5", "type": "tool_result", "content": [{"type": "text", "text": "report delivered"}]}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t6", "type": "tool_result", "content": [{"type": "text", "text": "report delivered"}]}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t9", "name": "StructuredOutput", "input": {"status": "done", "summary": "Implemented.", "questions": ""}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t9", "type": "tool_result", "content": "ok"}]}, "parent_tool_use_id": null, "session_id": "s-implement"}
+{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 648104, "num_turns": 5, "result": "{\"status\": \"done\", \"summary\": \"Implemented.\", \"questions\": \"\"}", "structured_output": {"status": "done", "summary": "Implemented.", "questions": ""}, "session_id": "s-implement"}
+Traceback (most recent call last):
+{"type": "system", "subtype": "hook_started", "hook_event": "SessionStart", "session_id": "s-review"}
+{"type": "system", "subtype": "init", "session_id": "s-review", "cwd": "/work", "model": "claude-fable-5-2"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Agent", "input": {"description": "Standards review of diff", "run_in_background": false, "prompt": "Do the work."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s-review"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r2", "name": "Bash", "input": {"command": "git diff", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "r1", "session_id": "s-review"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "r2", "type": "tool_result", "content": "diff"}]}, "parent_tool_use_id": "r1", "session_id": "s-review"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "r1", "type": "tool_result", "content": [{"type": "text", "text": "report delivered"}]}]}, "parent_tool_use_id": null, "session_id": "s-review"}
+{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 154840, "num_turns": 5, "result": "{\"blocking\": [], \"minor\": []}", "structured_output": {"blocking": [], "minor": []}, "session_id": "s-review"}

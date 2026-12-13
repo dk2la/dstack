@@ -1,0 +1,1045 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dstack</title>
+<link rel="icon" href="data:,">
+<style>
+  /* Colours are defined once, here. Each status has exactly one colour. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f4f1;
+    --surface: #fbfbf9;
+    --border: #d9dbd4;
+    --text: #22262b;
+    --muted: #666c74;
+    --status-working: #2f6fb5;
+    --status-done: #2f7d57;
+    --status-needs-you: #a96a0c;
+    --status-failed: #b3403a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171b;
+      --surface: #1c2026;
+      --border: #2e343c;
+      --text: #dfe3e8;
+      --muted: #8d95a0;
+      --status-working: #6aa7e8;
+      --status-done: #63b88c;
+      --status-needs-you: #dba24a;
+      --status-failed: #e2776f;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.02em; }
+  h2 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  main { padding: 20px 24px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  a { color: inherit; }
+  .muted { color: var(--muted); }
+  header .spacer { flex: 1; }
+  select {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+  }
+  #notice {
+    margin: 0;
+    padding: 8px 24px;
+    color: var(--status-failed);
+    border-bottom: 1px solid var(--status-failed);
+    background: var(--surface);
+    font-weight: 600;
+  }
+  #unreachable { margin: 0 0 14px; color: var(--status-failed); }
+  nav { display: flex; gap: 4px; }
+  nav button, #run-attempts {
+    font: inherit;
+    color: var(--muted);
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  nav button:hover { color: var(--text); }
+  nav button[aria-pressed="true"] { color: var(--text); background: var(--bg); border-color: var(--border); }
+  #run-attempts { color: var(--text); background: var(--bg); border-color: var(--border); cursor: default; }
+  /* History: one row per run, newest first. */
+  #history { max-width: 980px; }
+  #history .run {
+    display: grid;
+    grid-template-columns: 8.5em minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 4px 16px;
+    width: 100%;
+    padding: 8px 12px;
+    margin-bottom: 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  #history .run:hover, #history .run:focus-visible { border-color: var(--muted); }
+  #history .outcome { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  #history .outcome .dot { align-self: center; }
+  #history .issue { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  #history .name { font-weight: 600; }
+  #history .when { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  #history .empty { padding: 14px 12px; border: 1px dashed var(--border); border-radius: 6px; color: var(--muted); }
+  @media (max-width: 620px) {
+    #history .run { grid-template-columns: minmax(0, 1fr); }
+  }
+  #board {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 860px) {
+    #board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    #board { grid-template-columns: minmax(0, 1fr); }
+  }
+  .column h2 { display: flex; align-items: center; gap: 7px; }
+  .column .count { font-weight: 400; }
+  .column .empty {
+    padding: 14px 12px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    color: var(--muted);
+  }
+  .card {
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    margin-bottom: 8px;
+    overflow-wrap: anywhere;
+  }
+  .card .repo {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .card .title { display: block; font-weight: 600; text-decoration: none; }
+  .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
+  .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
+  .card .pr { display: inline-block; margin-top: 3px; font-size: 13px; color: var(--muted); }
+  .card .progress { margin-top: 3px; font-size: 13px; color: var(--status-working); }
+  .card .progress .stage { font-weight: 600; }
+  .card .progress .stage + .elapsed::before { content: " · "; }
+  .elapsed { font-variant-numeric: tabular-nums; }
+  .card { cursor: pointer; }
+  .card:hover { border-color: var(--muted); }
+  .card .open-run {
+    display: block;
+    margin-top: 5px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 13px;
+    color: var(--muted);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .card .open-run:hover, .card .open-run:focus-visible { color: var(--text); }
+  #run {
+    width: min(986px, 96vw); /* the three stages side by side, and the padding around them */
+    max-height: 92vh;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  #run::backdrop { background: rgba(10, 12, 15, 0.55); }
+  #run-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 14px 18px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  #run-head .about { flex: 1; min-width: 0; }
+  #run-title { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  #run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 13px; }
+  #run-meta .outcome { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  #run-close {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  #run-body { padding: 16px 18px 18px; overflow: auto; }
+  #run-body p { margin: 0; }
+  #diagram { display: block; }
+  #diagram .node { cursor: pointer; outline: none; }
+  #diagram .node:hover rect, #diagram .node:focus-visible rect { stroke-width: 2.5; }
+  #diagram .node.open rect { stroke-width: 2.5; fill: var(--bg); }
+  #diagram .node.active.open rect { fill: var(--status-working); }
+  /* The commands of the node that was opened, under the diagram. */
+  #node-commands { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+  #node-commands h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  #node-commands h3 .count { margin-left: 8px; font-weight: 400; color: var(--muted); }
+  #node-commands ol { margin: 0; padding-left: 2.6em; font-size: 12.5px; color: var(--muted); }
+  #node-commands li { padding: 1px 0; }
+  #node-commands code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  /* The diagram's colours are the page's: one per status, from the variables above. */
+  #diagram .stage-box { fill: var(--bg); stroke: var(--border); }
+  #diagram .stage-name {
+    fill: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  #diagram .stage-status { font-size: 12px; }
+  #diagram .node rect { fill: var(--surface); stroke-width: 1.5; }
+  #diagram .node .kind { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; }
+  #diagram .node .label { fill: var(--text); font-size: 12.5px; }
+  #diagram .node.session .label { font-weight: 600; }
+  #diagram .arrow { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+  #diagram #arrowhead path { fill: var(--muted); }
+  #diagram .s-running { --status: var(--status-working); }
+  #diagram .s-done { --status: var(--status-done); }
+  #diagram .s-failed { --status: var(--status-failed); }
+  #diagram .s-pending, #diagram .s-skipped { --status: var(--muted); }
+  #diagram .node rect { stroke: var(--status); }
+  #diagram .node .kind, #diagram .stage-status { fill: var(--status); }
+  #diagram .node circle { fill: var(--status); }
+  #diagram .node.s-pending rect, #diagram .node.s-skipped rect { stroke-dasharray: 4 3; }
+  #diagram .node.s-pending .label, #diagram .node.s-skipped .label { fill: var(--muted); }
+  /* The node at work: the accent colour, a gentle pulse, and what it is doing now. */
+  #diagram .node.active { --status: var(--status-working); }
+  #diagram .node.active rect {
+    stroke-width: 2.5;
+    fill: var(--status-working);
+    fill-opacity: 0.14;
+    animation: pulse 2s ease-in-out infinite;
+  }
+  #diagram .node .doing {
+    fill: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+  @keyframes pulse {
+    50% { stroke-opacity: 0.3; }
+  }
+  /* Reduced motion: the same highlight, standing still. */
+  @media (prefers-reduced-motion: reduce) {
+    #diagram .node.active rect { animation: none; }
+  }
+  footer { padding: 0 24px 24px; }
+  #legend { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; }
+  #legend li { display: flex; align-items: center; gap: 7px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .queued { background: var(--muted); }
+  .working { background: var(--status-working); }
+  .done { background: var(--status-done); }
+  .needs-you { background: var(--status-needs-you); }
+  .failed { background: var(--status-failed); }
+</style>
+</head>
+<body>
+<header>
+  <h1>dstack</h1>
+  <nav aria-label="Views">
+    <button id="view-board" type="button" aria-pressed="true">Board</button>
+    <button id="view-history" type="button" aria-pressed="false">History</button>
+  </nav>
+  <span class="muted" id="summary">connecting to the watcher…</span>
+  <span class="spacer"></span>
+  <label class="muted" for="project">Project</label>
+  <select id="project"><option value="">all projects</option></select>
+</header>
+<p id="notice" role="alert" hidden>Watcher not reachable. Showing the last data received.</p>
+<main>
+  <p id="unreachable" hidden></p>
+  <div id="board">
+    <section class="column" data-column="queued">
+      <h2><span class="dot queued"></span>Queued <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="working">
+      <h2><span class="dot working"></span>Working <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="needs_you">
+      <h2><span class="dot needs-you"></span>Needs you <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+    <section class="column" data-column="done">
+      <h2><span class="dot done"></span>Done <span class="count"></span></h2>
+      <ul></ul>
+    </section>
+  </div>
+  <ul id="history" hidden></ul>
+</main>
+<footer>
+  <ul id="legend" aria-label="Status colours">
+    <li><span class="dot working"></span>Working</li>
+    <li><span class="dot done"></span>Done</li>
+    <li><span class="dot needs-you"></span>Needs you</li>
+    <li><span class="dot failed"></span>Failed</li>
+  </ul>
+</footer>
+<dialog id="run" aria-labelledby="run-title">
+  <div id="run-head">
+    <div class="about">
+      <h3 id="run-title"></h3>
+      <div id="run-meta" class="muted"></div>
+    </div>
+    <select id="run-attempts" aria-label="Attempts at this issue" hidden></select>
+    <button id="run-close" type="button">Close</button>
+  </div>
+  <div id="run-body"></div>
+</dialog>
+<script>
+  "use strict";
+  var POLL_MS = 5000;
+  var FILTER_KEY = "dstack.project";
+  var EMPTY = {
+    queued: "Nothing is queued.",
+    working: "No agent is working.",
+    needs_you: "Nothing needs you.",
+    done: "Nothing is done yet."
+  };
+  var notice = document.getElementById("notice");
+  var summary = document.getElementById("summary");
+  var unreachable = document.getElementById("unreachable");
+  var project = document.getElementById("project");
+  var columns = document.querySelectorAll("#board .column");
+  var boardView = document.getElementById("board");
+  var historyView = document.getElementById("history");
+  var viewButtons = { board: document.getElementById("view-board"), history: document.getElementById("view-history") };
+  var board = null; // the last board received; kept on screen when a poll fails
+  var past = null; // the last history received: every run, newest first
+  var view = "board";
+
+  // The filter lives in this browser only: the server never hears about it.
+  function savedProject() {
+    try {
+      return localStorage.getItem(FILTER_KEY) || "";
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function saveProject(name) {
+    try {
+      localStorage.setItem(FILTER_KEY, name);
+    } catch (error) {
+      // storage is off: the choice lasts until the page is closed
+    }
+  }
+
+  var chosen = savedProject();
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function isWebLink(url) {
+    try {
+      return new URL(url).protocol === "https:";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function clockTime(stamp) {
+    var time = new Date(stamp);
+    return isNaN(time) ? stamp : time.toLocaleTimeString();
+  }
+
+  function age(stamp) {
+    var seconds = Math.max(0, Math.round((Date.now() - new Date(stamp)) / 1000));
+    if (isNaN(seconds)) return "";
+    if (seconds < 60) return " (" + seconds + "s ago)";
+    if (seconds < 3600) return " (" + Math.round(seconds / 60) + " min ago)";
+    return " (" + Math.round(seconds / 3600) + " h ago)";
+  }
+
+  // Time since `stamp`, kept current by `tick`: the page works it out, not the server.
+  function elapsed(stamp) {
+    var shown = element("span", "elapsed");
+    shown.dataset.since = stamp;
+    return shown;
+  }
+
+  function tick() {
+    Array.prototype.forEach.call(document.querySelectorAll(".elapsed"), function (shown) {
+      var seconds = Math.round((Date.now() - new Date(shown.dataset.since)) / 1000);
+      shown.textContent = isNaN(seconds) ? "" : duration(Math.max(0, seconds));
+    });
+  }
+
+  setInterval(tick, 1000);
+
+  function renderFilter(repos) {
+    var names = repos.map(function (repo) { return repo.name; });
+    // A saved choice for a repo that is no longer watched shows everything,
+    // but stays saved in case the repo comes back.
+    var active = names.indexOf(chosen) >= 0 ? chosen : "";
+    var wanted = [""].concat(names);
+    var shown = Array.prototype.map.call(project.options, function (option) {
+      return option.value;
+    });
+    if (wanted.join("\n") !== shown.join("\n")) {
+      project.replaceChildren();
+      wanted.forEach(function (name) {
+        var option = element("option", "", name || "all projects");
+        option.value = name;
+        project.appendChild(option);
+      });
+    }
+    project.value = active;
+    return active;
+  }
+
+  // A link out to GitHub, or plain text when the address is not one to follow.
+  function link(className, text, url) {
+    if (!isWebLink(url)) return element("span", className, text);
+    var anchor = element("a", className, text);
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    return anchor;
+  }
+
+  function renderCard(card, column) {
+    var item = element("li", "card");
+    var isPr = card.kind === "pull_request";
+    item.appendChild(element("span", "repo", card.repo + (isPr ? " PR #" : " #") + card.number));
+    item.appendChild(link("title", card.title, card.url));
+    if (card.note) item.appendChild(element("div", "note", card.note));
+    // A card being worked says how far its run has got and for how long it has run.
+    if (column === "working" && (card.stage || card.started_at)) {
+      var progress = item.appendChild(element("div", "progress"));
+      if (card.stage) progress.appendChild(element("span", "stage", card.stage));
+      if (card.started_at) progress.appendChild(elapsed(card.started_at));
+    }
+    // A pull request's card already links to it; an issue's card adds the link.
+    if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));
+    // The whole card opens its run; the button is the same thing for the keyboard.
+    var open = element("button", "open-run", "Run diagram");
+    open.type = "button";
+    item.appendChild(open);
+    item.addEventListener("click", function (event) {
+      if (event.target.closest("a")) return;
+      openRun(card.run_id, cardName(card), isPr
+        ? "No run: no agent run opened this pull request, so there is no diagram to show."
+        : "No run yet: no agent has started on this issue, so there is no diagram to show.");
+    });
+    return item;
+  }
+
+  function render() {
+    if (!board) return;
+    var repos = board.repos || [];
+    var active = renderFilter(repos);
+    var watching = repos.length === 1 ? "watching 1 repo" : "watching " + repos.length + " repos";
+    summary.textContent = watching + " · " + (board.refreshed_at
+      ? "GitHub data refreshed " + clockTime(board.refreshed_at) + age(board.refreshed_at)
+      : "GitHub data not refreshed yet");
+
+    var down = repos.filter(function (repo) {
+      return repo.reachable === false && (!active || repo.name === active);
+    });
+    unreachable.hidden = !down.length;
+    unreachable.textContent = down.map(function (repo) {
+      return repo.name + " is unreachable" + (repo.error ? " (" + repo.error + ")" : "") +
+        "; showing its cards from " +
+        (repo.refreshed_at ? clockTime(repo.refreshed_at) : "before the first refresh") + ".";
+    }).join(" ");
+
+    Array.prototype.forEach.call(columns, function (column) {
+      var name = column.dataset.column;
+      var cards = ((board.columns || {})[name] || []).filter(function (card) {
+        return !active || card.repo === active;
+      });
+      var list = column.querySelector("ul");
+      list.replaceChildren();
+      cards.forEach(function (card) { list.appendChild(renderCard(card, name)); });
+      if (!cards.length) {
+        var empty = board.refreshed_at ? EMPTY[name] : "Waiting for the first refresh.";
+        list.appendChild(element("li", "empty", empty));
+      }
+      column.querySelector(".count").textContent = cards.length ? cards.length : "";
+    });
+    renderHistory(active);
+    tick();
+  }
+
+  // ---- History: every run in the runs folder, newest first. ----
+
+  // The titles the board knows, by repo and issue: the logs themselves hold none.
+  function titles() {
+    var known = {};
+    Object.keys((board && board.columns) || {}).forEach(function (column) {
+      board.columns[column].forEach(function (card) {
+        if (card.kind === "issue") known[card.repo + "#" + card.number] = card.title;
+      });
+    });
+    return known;
+  }
+
+  // The attempts at one issue, newest first; the first is the latest.
+  function attemptsAt(repo, issue) {
+    return ((past && past.runs) || []).filter(function (run) {
+      return run.repo === repo && run.issue === issue;
+    });
+  }
+
+  function startedAt(stamp) {
+    var time = new Date(stamp);
+    return isNaN(time) ? "" : time.toLocaleString();
+  }
+
+  function runName(run, known) {
+    var title = known[run.repo + "#" + run.issue];
+    return run.repo + " #" + run.issue + (title ? " · " + title : "");
+  }
+
+  function renderHistory(active) {
+    var known = titles();
+    var runs = ((past && past.runs) || []).filter(function (run) {
+      return !active || run.repo === active;
+    });
+    // Drawn again only when something changed, so a row keeps the keyboard's focus.
+    var drawn = JSON.stringify([runs, runs.map(function (run) { return runName(run, known); }), !!past]);
+    if (historyView.dataset.drawn === drawn) return;
+    historyView.dataset.drawn = drawn;
+    historyView.replaceChildren();
+    runs.forEach(function (run) {
+      var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
+      var attempts = attemptsAt(run.repo, run.issue);
+      var row = element("button", "run");
+      row.type = "button";
+      var ended = row.appendChild(element("span", "outcome"));
+      ended.appendChild(element("span", "dot " + outcome[0]));
+      ended.appendChild(element("span", "", outcome[1]));
+      var about = row.appendChild(element("span"));
+      about.appendChild(element("span", "issue", run.repo + " #" + run.issue));
+      var title = known[run.repo + "#" + run.issue];
+      if (title) about.append(" ", element("span", "name", title));
+      var when = startedAt(run.started_at);
+      if (attempts.length > 1) {
+        when += " · attempt " + (attempts.length - attempts.indexOf(run)) + " of " + attempts.length;
+      }
+      row.appendChild(element("span", "when", when));
+      row.addEventListener("click", function () { openRun(run.id, runName(run, known)); });
+      historyView.appendChild(element("li")).appendChild(row);
+    });
+    if (!runs.length) {
+      historyView.appendChild(element("li", "empty", past ? "No runs yet." : "Loading the runs…"));
+    }
+  }
+
+  function showView(name) {
+    view = name;
+    boardView.hidden = view !== "board";
+    historyView.hidden = view !== "history";
+    Object.keys(viewButtons).forEach(function (key) {
+      viewButtons[key].setAttribute("aria-pressed", String(key === view));
+    });
+  }
+
+  Object.keys(viewButtons).forEach(function (key) {
+    viewButtons[key].addEventListener("click", function () { showView(key); });
+  });
+
+  // ---- The run panel: one run's flow diagram, opened from a card. ----
+  // It is a modal dialog laid over the board, so closing it leaves the board
+  // exactly where it was. The address remembers the open run as #run=<id>.
+
+  // The SVG namespace, taken from the browser so the page spells out no address.
+  var SVG = new DOMParser().parseFromString("<svg></svg>", "text/html").body.firstChild.namespaceURI;
+  var RUN_HASH = "#run=";
+  var RUN_POLL_MS = 2000; // how often a live run's diagram is asked for again
+  var STAGE_W = 300, STAGE_GAP = 24, STAGE_HEAD = 58;
+  var NODE_H = 40, NODE_GAP = 12, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
+  var DOING_H = 18; // what the active node grows by, for its "doing now" line
+  var OUTCOMES = {
+    done: ["done", "Done"],
+    failed: ["failed", "Failed"],
+    "needs-info": ["needs-you", "Needs info"],
+    running: ["working", "Running"],
+    unknown: ["queued", "Outcome unknown"]
+  };
+  var STAGE_STATUS = {
+    pending: "not started",
+    running: "running",
+    done: "done",
+    failed: "failed",
+    skipped: "skipped"
+  };
+  var KINDS = { session: "session", skill: "skill", agent: "sub-agent" };
+  var panel = document.getElementById("run");
+  var runTitle = document.getElementById("run-title");
+  var runMeta = document.getElementById("run-meta");
+  var runBody = document.getElementById("run-body");
+  var asked = 0; // counts openings, so a slow answer for a closed panel is dropped
+  var runTimer = null; // the next look at a live run
+  var runText = ""; // the run on screen, as it was received
+  var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
+  var shownRun = null; // the run in the panel and the name it was opened under
+  var picking = null; // whose attempts the picker offers: a repo, an issue, the attempt chosen
+  var attemptPicker = document.getElementById("run-attempts");
+
+  function cardName(card) {
+    var kind = card.kind === "pull_request" ? " PR #" : " #";
+    return card.repo + kind + card.number + " · " + card.title;
+  }
+
+  function duration(seconds) {
+    if (seconds < 60) return seconds + " s";
+    var minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + " min " + (seconds % 60) + " s";
+    return Math.floor(minutes / 60) + " h " + (minutes % 60) + " min";
+  }
+
+  function svg(tag, attributes, text) {
+    var node = document.createElementNS(SVG, tag);
+    Object.keys(attributes || {}).forEach(function (name) {
+      node.setAttribute(name, attributes[name]);
+    });
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function clip(text, width, charWidth) {
+    var fits = Math.max(4, Math.floor(width / charWidth));
+    return text.length > fits ? text.slice(0, fits - 1) + "…" : text;
+  }
+
+  // Where every node of a stage goes: one row each, in the order the work was
+  // triggered, indented one step under the node that triggered it.
+  function placeStage(stage, nodes, arrows) {
+    var children = {}, byId = {}, seen = {}, placed = [];
+    nodes.forEach(function (node) { byId[node.id] = node; });
+    arrows.forEach(function (arrow) {
+      if (byId[arrow.from] && byId[arrow.to]) {
+        (children[arrow.from] = children[arrow.from] || []).push(arrow.to);
+      }
+    });
+    function place(id, depth) {
+      if (seen[id]) return;
+      seen[id] = true;
+      placed.push({ node: byId[id], depth: depth });
+      (children[id] || []).forEach(function (child) { place(child, depth + 1); });
+    }
+    if (byId[stage.root]) place(stage.root, 0);
+    // A node nothing points at still gets its row.
+    nodes.forEach(function (node) { place(node.id, 1); });
+    return placed;
+  }
+
+  // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
+  // What a node is, in words: its kind and label, and its status when asked for.
+  function caption(node, withStatus) {
+    var text = (KINDS[node.kind] || node.kind) + ": " + node.label;
+    return withStatus ? text + " (" + (STAGE_STATUS[node.status] || node.status) + ")" : text;
+  }
+
+  function drawDiagram(run, onOpen) {
+    var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
+    var columns = stages.map(function (stage) {
+      var own = nodes.filter(function (node) { return node.stage === stage.name; });
+      return placeStage(stage, own, arrows);
+    });
+    // Only a live run has a node at work.
+    var active = run.live && run.active ? run.active : null;
+    var doing = active && typeof active.command === "string" ? active.command : "";
+    function heightOf(node) {
+      return NODE_H + (active && active.node === node.id && doing ? DOING_H : 0);
+    }
+    var tallest = Math.max.apply(null, [NODE_H + NODE_GAP].concat(columns.map(function (column) {
+      return column.reduce(function (sum, entry) { return sum + heightOf(entry.node) + NODE_GAP; }, 0);
+    })));
+    var width = stages.length * STAGE_W + Math.max(0, stages.length - 1) * STAGE_GAP;
+    var height = STAGE_HEAD + tallest + PAD;
+    var drawing = svg("svg", {
+      id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
+      role: "group", "aria-label": "Flow diagram of the run"
+    });
+    var defs = svg("defs");
+    var head = svg("marker", {
+      id: "arrowhead", viewBox: "0 0 8 8", refX: 7, refY: 4,
+      markerWidth: 7, markerHeight: 7, orient: "auto"
+    });
+    head.appendChild(svg("path", { d: "M0 0 L8 4 L0 8 Z" }));
+    defs.appendChild(head);
+    drawing.appendChild(defs);
+
+    var at = {}; // node id -> where it was drawn
+    var boxes = []; // drawn last, over the arrows
+    stages.forEach(function (stage, index) {
+      var left = index * (STAGE_W + STAGE_GAP);
+      var column = svg("g", { "class": "stage s-" + stage.status });
+      column.appendChild(svg("rect", {
+        "class": "stage-box", x: left + 0.5, y: 0.5, width: STAGE_W - 1, height: height - 1, rx: 8
+      }));
+      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.name));
+      var status = STAGE_STATUS[stage.status] || stage.status;
+      if (typeof stage.duration_ms === "number") {
+        status += " · " + duration(Math.round(stage.duration_ms / 1000));
+      }
+      column.appendChild(svg("text", { "class": "stage-status", x: left + PAD, y: 42 }, status));
+      drawing.appendChild(column);
+
+      var y = STAGE_HEAD;
+      columns[index].forEach(function (entry) {
+        var node = entry.node;
+        var x = left + PAD + Math.min(entry.depth, MAX_INDENTS) * INDENT;
+        var boxWidth = left + STAGE_W - PAD - x;
+        var boxHeight = heightOf(node);
+        var kind = KINDS[node.kind] || node.kind;
+        var isActive = active && active.node === node.id;
+        // A skill counts as done once it is loaded, though the work under it goes on.
+        var shown = isActive ? "at work" : STAGE_STATUS[node.status] || node.status;
+        var said = caption(node, true) + (isActive && doing ? ", doing now: " + doing : "");
+        at[node.id] = { x: x, y: y, height: boxHeight };
+        var group = svg("g", {
+          "class": "node " + node.kind + " s-" + node.status + (isActive ? " active" : ""),
+          "data-node": node.id,
+          tabindex: 0, role: "button", "aria-pressed": "false",
+          "aria-label": said + ", show its commands"
+        });
+        group.addEventListener("click", function () { onOpen(node, group); });
+        group.addEventListener("keydown", function (event) {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          onOpen(node, group);
+        });
+        group.appendChild(svg("title", {}, said));
+        group.appendChild(svg("rect", {
+          x: x, y: y, width: boxWidth, height: boxHeight, rx: node.kind === "skill" ? NODE_H / 2 : 5
+        }));
+        group.appendChild(svg("circle", { cx: x + 14, cy: y + NODE_H / 2, r: 4 }));
+        group.appendChild(svg("text", { "class": "kind", x: x + 26, y: y + 15 }, kind + " · " + shown));
+        group.appendChild(svg("text", { "class": "label", x: x + 26, y: y + 31 },
+          clip(node.label, boxWidth - 36, 6.6)));
+        if (isActive && doing) {
+          group.appendChild(svg("text", { "class": "doing", x: x + 26, y: y + NODE_H + 7 },
+            clip(doing, boxWidth - 36, 6.7)));
+        }
+        boxes.push(group);
+        y += boxHeight + NODE_GAP;
+      });
+    });
+
+    // An arrow means "this triggered that": down from the caller, into the node it created.
+    arrows.forEach(function (arrow) {
+      var from = at[arrow.from], to = at[arrow.to];
+      if (!from || !to) return;
+      var down = Math.min(from.x + 10, to.x - 8);
+      var middle = to.y + NODE_H / 2;
+      drawing.appendChild(svg("path", {
+        "class": "arrow", "marker-end": "url(#arrowhead)",
+        d: "M" + down + " " + (from.y + from.height) + " V" + middle + " H" + (to.x - 1)
+      }));
+    });
+    boxes.forEach(function (box) { drawing.appendChild(box); });
+    return drawing;
+  }
+
+  // The commands one node ran, in order: each is one line the server already wrote.
+  // Fills `title`, the only part announced to a screen reader, with the node's caption
+  // and how many commands there are, and returns what goes under it.
+  function listCommands(node, title) {
+    var commands = Array.isArray(node.commands) ? node.commands : [];
+    title.replaceChildren(caption(node, false), element("span", "count",
+      !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
+    if (!commands.length) {
+      return element("p", "muted", "No commands were recorded for this node.");
+    }
+    var list = element("ol");
+    commands.forEach(function (command) {
+      list.appendChild(element("li")).appendChild(element("code", "", command));
+    });
+    return list;
+  }
+
+  // The other attempts at the issue of the run in the panel, when it was tried more
+  // than once. Drawn again only when the attempts changed, so an open list stays open.
+  function renderAttempts() {
+    var attempts = picking ? attemptsAt(picking.repo, picking.issue) : [];
+    var listed = attempts.some(function (attempt) { return attempt.id === picking.id; });
+    var labels = attempts.map(function (attempt, index) {
+      return "attempt " + (attempts.length - index) + " of " + attempts.length +
+        (index ? "" : ", the latest") + " · " + startedAt(attempt.started_at) +
+        " · " + (OUTCOMES[attempt.outcome] || OUTCOMES.unknown)[1];
+    });
+    attemptPicker.hidden = attempts.length < 2 || !listed;
+    if (attemptPicker.hidden) return;
+    var drawn = attempts.map(function (attempt) { return attempt.id; }).concat(labels).join("\n");
+    if (attemptPicker.dataset.drawn !== drawn) {
+      attemptPicker.dataset.drawn = drawn;
+      attemptPicker.replaceChildren();
+      attempts.forEach(function (attempt, index) {
+        attemptPicker.appendChild(element("option", "", labels[index])).value = attempt.id;
+      });
+    }
+    attemptPicker.value = picking.id;
+  }
+
+  attemptPicker.addEventListener("change", function () {
+    // The picker stays while the chosen attempt loads, and if it cannot be loaded.
+    if (picking) openRun(attemptPicker.value, picking.name, "", picking);
+  });
+
+  function showRun(run, name) {
+    shownRun = { run: run, name: name };
+    picking = { repo: run.repo, issue: run.issue, id: run.id, name: name };
+    renderAttempts();
+    runTitle.textContent = name || run.repo + " #" + run.issue;
+    var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
+    var badge = element("span", "outcome");
+    badge.appendChild(element("span", "dot " + outcome[0]));
+    badge.appendChild(element("span", "", outcome[1]));
+    // The log ends with the sessions: the pull request's checks and merge are not in it.
+    badge.title = "As far as the run's log shows; what happened to the pull request afterwards is not in the log.";
+    runMeta.replaceChildren(badge);
+    if (run.outcome === "done") {
+      runMeta.appendChild(element("span", "", "sessions only, not the pull request's checks or merge"));
+    }
+    if (typeof run.duration_seconds === "number") {
+      runMeta.appendChild(element("span", "", "took " + duration(run.duration_seconds)));
+    } else if (run.live && run.started_at) {
+      runMeta.appendChild(element("span", "", "running for ")).appendChild(elapsed(run.started_at));
+    }
+    var started = new Date(run.started_at);
+    if (!isNaN(started)) {
+      runMeta.appendChild(element("span", "", "started " + started.toLocaleString()));
+    }
+    var commands = element("section");
+    commands.id = "node-commands";
+    var title = element("h3");
+    title.setAttribute("aria-live", "polite");
+    commands.append(title, element("p", "muted", "Open a node to see the commands it ran."));
+    var opened = null;
+    function open(node, box) {
+      if (opened) {
+        opened.classList.remove("open");
+        opened.setAttribute("aria-pressed", "false");
+      }
+      opened = box;
+      openNode = node.id;
+      box.classList.add("open");
+      box.setAttribute("aria-pressed", "true");
+      title.nextSibling.replaceWith(listCommands(node, title));
+    }
+    var diagram = drawDiagram(run, function (node, box) {
+      open(node, box);
+      commands.scrollIntoView({ block: "nearest" });
+    });
+    // A live run is drawn again as it grows: the reader stays where they were, with
+    // the same node open and the same node under the keyboard.
+    var scrolled = [runBody.scrollLeft, runBody.scrollTop];
+    var focused = runBody.contains(document.activeElement)
+      ? document.activeElement.getAttribute("data-node") : null;
+    runBody.replaceChildren(diagram, commands);
+    (run.nodes || []).forEach(function (node) {
+      if (node.id !== openNode && node.id !== focused) return;
+      Array.prototype.forEach.call(diagram.querySelectorAll(".node"), function (box) {
+        if (box.getAttribute("data-node") !== node.id) return;
+        if (node.id === openNode) open(node, box);
+        if (node.id === focused) box.focus({ preventScroll: true });
+      });
+    });
+    runBody.scrollLeft = scrolled[0];
+    runBody.scrollTop = scrolled[1];
+    tick();
+  }
+
+  function say(text) {
+    shownRun = null;
+    runMeta.replaceChildren();
+    runBody.replaceChildren(element("p", "muted", text));
+  }
+
+  function setRunHash(runId) {
+    var address = location.pathname + location.search + (runId ? RUN_HASH + encodeURI(runId) : "");
+    try {
+      history.replaceState(null, "", address);
+    } catch (error) {
+      // the address just does not follow the panel
+    }
+  }
+
+  // Open the panel on a run. A card with no run opens it too, and says so.
+  // `sameIssue` is given when the run was chosen among an issue's attempts.
+  function openRun(runId, name, withoutRun, sameIssue) {
+    var request = ++asked;
+    picking = sameIssue ? { repo: sameIssue.repo, issue: sameIssue.issue, id: runId, name: name } : null;
+    renderAttempts();
+    clearTimeout(runTimer);
+    runText = "";
+    openNode = null;
+    runTitle.textContent = name || "Run";
+    if (!panel.open) panel.showModal();
+    if (!runId) {
+      setRunHash("");
+      say(withoutRun);
+      return;
+    }
+    setRunHash(runId);
+    say("Loading the run…");
+    loadRun(runId, name, request);
+  }
+
+  // Ask for the run and draw it; while it is live, ask again every RUN_POLL_MS.
+  // A run that has ended is asked for once: its diagram no longer changes.
+  function loadRun(runId, name, request) {
+    function again() {
+      runTimer = setTimeout(function () { loadRun(runId, name, request); }, RUN_POLL_MS);
+    }
+    fetch("/api/runs/" + encodeURI(runId), { cache: "no-store" })
+      .then(function (response) {
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error("status " + response.status);
+        return response.text();
+      })
+      .then(
+        function (text) {
+          if (request !== asked) return;
+          if (text === null) {
+            say("This run was not found: its log is no longer in the runs folder.");
+            return;
+          }
+          var run = JSON.parse(text);
+          if (text !== runText) showRun(run, name); // nothing new: nothing redrawn
+          runText = text;
+          if (run.live) again();
+        },
+        function () {
+          if (request !== asked) return;
+          // A live run already on screen stays there, and is asked for again.
+          if (runText) again();
+          else say("Watcher not reachable: the run could not be loaded.");
+        }
+      );
+  }
+
+  document.getElementById("run-close").addEventListener("click", function () { panel.close(); });
+  panel.addEventListener("click", function (event) {
+    if (event.target === panel) panel.close(); // a click on the backdrop
+  });
+  panel.addEventListener("close", function () {
+    asked += 1;
+    clearTimeout(runTimer);
+    setRunHash("");
+  });
+
+  // An address that names a run opens it, with or without a card for it.
+  function openFromAddress() {
+    if (location.hash.indexOf(RUN_HASH) !== 0) return;
+    var runId;
+    try {
+      runId = decodeURI(location.hash.slice(RUN_HASH.length));
+    } catch (error) {
+      return;
+    }
+    if (runId) openRun(runId, "");
+  }
+
+  window.addEventListener("hashchange", openFromAddress);
+  openFromAddress();
+
+  project.addEventListener("change", function () {
+    chosen = project.value;
+    saveProject(chosen);
+    render();
+  });
+
+  function ask(path) {
+    return fetch(path, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) throw new Error("status " + response.status);
+      return response.json();
+    });
+  }
+
+  // A run opened before the board knew it was being worked was drawn as ended and is
+  // not being asked for again. Once the board shows it in Working, follow it.
+  function followIfStarted() {
+    if (!shownRun || shownRun.run.live || !panel.open) return;
+    var working = ((board && board.columns) || {}).working || [];
+    if (!working.some(function (card) { return card.run_id === shownRun.run.id; })) return;
+    clearTimeout(runTimer);
+    loadRun(shownRun.run.id, shownRun.name, asked);
+  }
+
+  // A failed poll only raises the notice: whatever was rendered last stays on screen.
+  function poll() {
+    // History that could not be read keeps the last one: it must not cost the board its refresh.
+    var history = ask("/api/history").then(function (received) { past = received; }, function () {});
+    ask("/api/board")
+      .then(function (received) { return history.then(function () { return received; }); })
+      .then(
+        function (received) {
+          board = received;
+          notice.hidden = true;
+          render(); // outside the failure branch: a drawing bug is not a lost watcher
+          renderAttempts();
+          followIfStarted();
+        },
+        function () {
+          notice.hidden = false;
+          if (!board) summary.textContent = "no data yet";
+        }
+      )
+      .finally(function () {
+        setTimeout(poll, POLL_MS);
+      });
+  }
+
+  poll();
+</script>
+</body>
+</html>

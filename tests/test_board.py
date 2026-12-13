@@ -1,0 +1,470 @@
+"""The board, read the way the page reads it: over HTTP from a running server."""
+
+import json
+import threading
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dstack.board import Board
+from dstack.config import Config
+from dstack.github import Issue
+from dstack.pipeline import Outcome
+from dstack.ui import UiServer
+from dstack.watcher import Watcher
+from dstack.workspace import branch_name
+
+from .fakes import FakeAgent, FakeGitHub, FakeNotifier, FakePr, FakeWorkspace, make_issue
+
+DEMO, OTHER = "dk2la/demo", "dk2la/other"
+
+
+class Page:
+    """A served board whose GitHub data and clock the test controls."""
+
+    def __init__(self) -> None:
+        self.github = FakeGitHub()
+        self.time = datetime(2026, 12, 12, 10, 0, 0, tzinfo=UTC)
+        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, now=lambda: self.time)
+        self.server = UiServer(self.board, port=0)
+        self.server.start()
+
+    def read(self) -> dict[str, Any]:
+        with urllib.request.urlopen(self.server.url + "api/board", timeout=5) as response:
+            return json.loads(response.read())
+
+    def refreshed(self) -> dict[str, Any]:
+        self.board.refresh()
+        return self.read()
+
+    def column(self, name: str) -> list[dict[str, Any]]:
+        return self.refreshed()["columns"][name]
+
+    def open_release(self, repo: str, closes: int, created_at: str) -> FakePr:
+        """An open pull request from the integration branch into the release branch."""
+        body = "Release\n" + "".join(f"- Closes #{n}: something\n" for n in range(50, 50 + closes))
+        return self.open_pr(repo, "develop", "master", "Release", body, created_at)
+
+    def open_issue_pr(
+        self, repo: str, number: int, created_at: str = "2026-02-01T00:00:00Z"
+    ) -> FakePr:
+        """The open pull request of an issue's own branch."""
+        issue = self.github.issues[(repo, number)]
+        head = branch_name(issue.number, issue.title)
+        return self.open_pr(repo, head, "develop", f"{issue.title} (#{number})", "", created_at)
+
+    def open_pr(
+        self, repo: str, head: str, base: str, title: str, body: str, created_at: str
+    ) -> FakePr:
+        """An open pull request, as the fake GitHub holds it, created at the given time."""
+        pr = self.github.pr_numbered(self.github.create_pr(repo, head, base, title, body).number)
+        pr.created_at = created_at
+        return pr
+
+
+@pytest.fixture
+def page() -> Iterator[Page]:
+    page = Page()
+    yield page
+    page.server.close()
+
+
+def cards(column: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    return [(card["repo"], card["number"]) for card in column]
+
+
+def kinds(column: list[dict[str, Any]]) -> list[tuple[str, str, int]]:
+    return [(card["kind"], card["repo"], card["number"]) for card in column]
+
+
+def reachable(board: dict[str, Any]) -> dict[str, bool]:
+    return {repo["name"]: repo["reachable"] for repo in board["repos"]}
+
+
+def test_before_the_first_refresh_the_board_is_empty_and_says_so(page: Page):
+    board = page.read()
+
+    assert board["refreshed_at"] is None
+    assert reachable(board) == {DEMO: True, OTHER: True}
+    assert board["columns"] == {"queued": [], "working": [], "needs_you": [], "done": []}
+
+
+def test_queued_shows_every_open_ready_issue_oldest_first_across_repos(page: Page):
+    page.github.add(DEMO, make_issue(3))
+    page.github.add(OTHER, make_issue(2))
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(4, state="closed"))
+    page.github.add(DEMO, make_issue(5, labels=("bug",)))
+
+    assert cards(page.column("queued")) == [(DEMO, 1), (OTHER, 2), (DEMO, 3)]
+
+
+def test_issues_created_at_the_same_moment_are_ordered_by_number(page: Page):
+    for number in (9, 2, 5):
+        page.github.add(DEMO, make_issue(number, created_at="2026-01-01T00:00:00Z"))
+
+    assert cards(page.column("queued")) == [(DEMO, 2), (DEMO, 5), (DEMO, 9)]
+
+
+def test_a_card_carries_its_repo_title_and_link(page: Page):
+    page.github.add(DEMO, make_issue(7, "Add CSV export"))
+
+    [card] = page.column("queued")
+
+    assert card["repo"] == DEMO
+    assert card["number"] == 7
+    assert card["title"] == "Add CSV export"
+    assert card["url"] == "https://github.com/dk2la/demo/issues/7"
+    assert card["note"] == ""
+
+
+def test_a_queued_issue_names_its_open_blockers_only(page: Page):
+    page.github.add(DEMO, make_issue(1, body="Blocked by #5, #6 and #999"))
+    page.github.add(DEMO, make_issue(5, labels=("bug",)))
+    page.github.add(DEMO, make_issue(6, labels=("agent-done",)))
+
+    [card] = page.column("queued")
+
+    assert card["note"] == "blocked by #5, #999"
+
+
+def test_a_blocker_is_looked_up_in_the_cards_own_repo(page: Page):
+    page.github.add(OTHER, make_issue(1, body="Blocked by #5"))
+    page.github.add(DEMO, make_issue(5, labels=(), state="closed"))
+
+    [card] = page.column("queued")
+
+    assert card["note"] == "blocked by #5"
+
+
+def test_a_queued_issue_from_a_stranger_says_so(page: Page):
+    page.github.add(DEMO, make_issue(1, author="stranger", body="Blocked by #5"))
+
+    [card] = page.column("queued")
+
+    assert card["author"] == "stranger"
+    assert card["note"] == "skipped: stranger is not on the allowlist"
+
+
+def test_working_shows_every_open_in_progress_issue(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
+    page.github.add(OTHER, make_issue(2, labels=("agent-in-progress",)))
+    page.github.add(DEMO, make_issue(3))
+
+    board = page.refreshed()
+
+    assert cards(board["columns"]["working"]) == [(DEMO, 1), (OTHER, 2)]
+    assert cards(board["columns"]["queued"]) == [(DEMO, 3)]
+    assert board["columns"]["needs_you"] == []
+    assert board["columns"]["done"] == []
+
+
+def test_the_board_changes_only_after_a_refresh(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    assert cards(page.column("queued")) == [(DEMO, 1)]
+
+    page.github.add(DEMO, make_issue(2))
+    page.github.set_state(DEMO, 1, "agent-in-progress")
+
+    assert cards(page.read()["columns"]["queued"]) == [(DEMO, 1)]
+    board = page.refreshed()
+    assert cards(board["columns"]["queued"]) == [(DEMO, 2)]
+    assert cards(board["columns"]["working"]) == [(DEMO, 1)]
+
+
+def test_the_board_says_when_it_was_last_refreshed(page: Page):
+    assert page.refreshed()["refreshed_at"] == "2026-12-12T10:00:00Z"
+
+    page.time = page.time.replace(minute=1)
+
+    assert page.read()["refreshed_at"] == "2026-12-12T10:00:00Z"
+    assert page.refreshed()["refreshed_at"] == "2026-12-12T10:01:00Z"
+
+
+def test_an_unreachable_repo_keeps_its_cards_and_is_marked(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(OTHER, make_issue(2))
+    page.github.add(OTHER, make_issue(3, labels=("agent-in-progress",)))
+    page.refreshed()
+
+    page.github.down_repos = {OTHER}
+    page.github.add(DEMO, make_issue(4))
+    page.github.add(OTHER, replace(page.github.issues[(OTHER, 2)], state="closed"))
+    page.time = page.time.replace(minute=1)
+    board = page.refreshed()
+
+    assert reachable(board) == {DEMO: True, OTHER: False}
+    assert cards(board["columns"]["queued"]) == [(DEMO, 1), (OTHER, 2), (DEMO, 4)]
+    assert {repo["name"]: bool(repo["error"]) for repo in board["repos"]} == {DEMO: False, OTHER: True}
+    assert cards(board["columns"]["working"]) == [(OTHER, 3)]
+    assert board["refreshed_at"] == "2026-12-12T10:01:00Z"
+    assert {repo["name"]: repo["refreshed_at"] for repo in board["repos"]} == {
+        DEMO: "2026-12-12T10:01:00Z",
+        OTHER: "2026-12-12T10:00:00Z",
+    }
+
+    page.github.down_repos = set()
+    board = page.refreshed()
+
+    assert reachable(board) == {DEMO: True, OTHER: True}
+    assert cards(board["columns"]["queued"]) == [(DEMO, 1), (DEMO, 4)]
+
+
+def test_a_repo_that_fails_half_way_through_its_refresh_keeps_all_its_cards(page: Page):
+    page.github.add(DEMO, make_issue(1, body="Blocked by #5"))
+    page.github.add(DEMO, make_issue(5, labels=("agent-in-progress",)))
+    page.refreshed()
+
+    page.github.fail_on = {"get_issue"}
+    page.github.set_state(DEMO, 5, "agent-done")
+    board = page.refreshed()
+
+    assert reachable(board)[DEMO] is False
+    assert cards(board["columns"]["working"]) == [(DEMO, 5)]
+    assert board["columns"]["queued"][0]["note"] == "blocked by #5"
+
+
+def test_a_bug_while_refreshing_one_repo_is_raised_after_the_others_are_refreshed(page: Page):
+    page.github.add(OTHER, make_issue(2))
+    listed = page.github.list_issues
+
+    def broken(repo: str, label: str, state: str = "open") -> list[Issue]:
+        if repo == DEMO:
+            raise TypeError("a bug, not the network")
+        return listed(repo, label, state)
+
+    page.github.list_issues = broken  # type: ignore[method-assign]
+
+    with pytest.raises(TypeError):
+        page.board.refresh()
+
+    board = page.read()
+    assert reachable(board) == {DEMO: False, OTHER: True}
+    assert board["repos"][0]["error"] == "a bug, not the network"
+    assert cards(board["columns"]["queued"]) == [(OTHER, 2)]
+
+
+def test_with_github_down_the_refresh_time_stays_at_the_last_success(page: Page):
+    page.refreshed()
+    page.github.down = True
+    page.time = page.time.replace(minute=5)
+
+    board = page.refreshed()
+
+    assert reachable(board) == {DEMO: False, OTHER: False}
+    assert board["refreshed_at"] == "2026-12-12T10:00:00Z"
+
+
+def test_a_watcher_pass_refreshes_the_board_through_its_hook(page: Page, tmp_path: Path):
+    config = Config(repos=[DEMO, OTHER])
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(2))
+    page.github.add(OTHER, make_issue(3, author="stranger"))
+    released = threading.Event()
+
+    def run_issue(repo: str, issue: Issue) -> Outcome:
+        released.wait(timeout=10)
+        return Outcome(repo, issue, "done", "ok", tmp_path / "log")
+
+    watcher = Watcher(
+        config, page.github, FakeWorkspace(tmp_path), FakeAgent(), run_issue, FakeNotifier(),
+        on_pass_end=page.board.refresh,
+    )  # fmt: skip
+
+    watcher.poll()
+    try:
+        board = page.read()
+    finally:
+        released.set()
+        watcher.wait()
+
+    assert cards(board["columns"]["queued"]) == [(DEMO, 1), (DEMO, 2), (OTHER, 3)]
+    assert board["refreshed_at"] == "2026-12-12T10:00:00Z"
+
+
+def test_needs_you_lists_release_prs_then_failed_runs_prs_then_needs_info_issues(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("needs-info",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(3, labels=("agent-done",)))
+    failed = page.open_issue_pr(DEMO, 2, created_at="2026-01-01T00:00:00Z")
+    release = page.open_release(DEMO, closes=1, created_at="2026-03-01T00:00:00Z")
+
+    assert kinds(page.column("needs_you")) == [
+        ("pull_request", DEMO, release.number),
+        ("pull_request", DEMO, failed.number),
+        ("issue", DEMO, 1),
+    ]
+
+
+def test_the_release_pr_closing_the_most_issues_comes_first_across_repos(page: Page):
+    small = page.open_release(DEMO, closes=1, created_at="2026-01-01T00:00:00Z")
+    large = page.open_release(OTHER, closes=3, created_at="2026-03-01T00:00:00Z")
+
+    assert cards(page.column("needs_you")) == [(OTHER, large.number), (DEMO, small.number)]
+
+
+def test_release_prs_closing_equally_many_issues_are_listed_oldest_first(page: Page):
+    newer = page.open_release(DEMO, closes=2, created_at="2026-03-01T00:00:00Z")
+    older = page.open_release(OTHER, closes=2, created_at="2026-01-01T00:00:00Z")
+
+    assert cards(page.column("needs_you")) == [(OTHER, older.number), (DEMO, newer.number)]
+
+
+def test_an_issue_closed_twice_in_a_release_body_counts_once(page: Page):
+    twice = page.open_release(DEMO, closes=1, created_at="2026-01-01T00:00:00Z")
+    twice.body += "- Closes #50: something\n"
+    two = page.open_release(OTHER, closes=2, created_at="2026-03-01T00:00:00Z")
+
+    assert cards(page.column("needs_you")) == [(OTHER, two.number), (DEMO, twice.number)]
+
+
+def test_the_needs_you_groups_hold_their_order_across_repos(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("needs-info",)))
+    page.github.add(OTHER, make_issue(2, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(4, labels=("agent-failed",)))
+    page.github.add(OTHER, make_issue(3, labels=("needs-info",)))
+    late = page.open_issue_pr(DEMO, 4, created_at="2026-02-02T00:00:00Z")
+    early = page.open_issue_pr(OTHER, 2, created_at="2026-02-01T00:00:00Z")
+    release = page.open_release(OTHER, closes=0, created_at="2026-05-01T00:00:00Z")
+
+    assert kinds(page.column("needs_you")) == [
+        ("pull_request", OTHER, release.number),
+        ("pull_request", OTHER, early.number),
+        ("pull_request", DEMO, late.number),
+        ("issue", DEMO, 1),
+        ("issue", OTHER, 3),
+    ]
+
+
+def test_only_open_prs_of_open_failed_issues_need_you(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-failed",), state="closed"))
+    page.github.add(DEMO, make_issue(3, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(4, labels=("agent-failed",)))
+    page.open_issue_pr(DEMO, 2)
+    page.open_issue_pr(DEMO, 3).state = "closed"
+    kept = page.open_issue_pr(DEMO, 4)
+    page.open_pr(DEMO, "someone-elses-branch", "develop", "Unrelated", "", "2026-01-01T00:00:00Z")
+
+    board = page.refreshed()
+
+    assert cards(board["columns"]["needs_you"]) == [(DEMO, kept.number)]
+    assert all(cards(board["columns"][name]) == [] for name in ("queued", "working", "done"))
+
+
+def test_a_pull_request_card_carries_its_title_and_links_to_the_pull_request(page: Page):
+    page.github.add(DEMO, make_issue(2, "Add CSV export", labels=("agent-failed",)))
+    failed = page.open_issue_pr(DEMO, 2)
+    release = page.open_release(DEMO, closes=2, created_at="2026-03-01T00:00:00Z")
+
+    first, second = page.column("needs_you")
+
+    assert (first["title"], first["url"], first["pr_url"]) == ("Release", release.url, release.url)
+    assert first["note"] == "release with 2 issues"
+    assert (second["title"], second["url"]) == ("Add CSV export (#2)", failed.url)
+    assert second["pr_url"] == failed.url == f"https://github.com/dk2la/demo/pull/{failed.number}"
+    assert second["note"] == "left open by the failed run of #2"
+
+
+def test_failed_runs_prs_opened_at_the_same_moment_are_ordered_by_number(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-failed",)))
+    page.github.add(OTHER, make_issue(2, labels=("agent-failed",)))
+    page.open_release(OTHER, closes=0, created_at="2026-01-01T00:00:00Z").state = "closed"
+    second = page.open_issue_pr(DEMO, 1)
+    first = page.open_issue_pr(OTHER, 2)
+    first.number, second.number = 200, 201
+
+    assert cards(page.column("needs_you")) == [(OTHER, 200), (DEMO, 201)]
+
+
+def test_a_retitled_issue_keeps_the_pull_request_of_its_branch(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-failed",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-in-progress",)))
+    page.github.add(DEMO, make_issue(12, labels=("agent-in-progress",)))
+    failed, working = page.open_issue_pr(DEMO, 1), page.open_issue_pr(DEMO, 2)
+    for number in (1, 2):
+        issue = page.github.issues[(DEMO, number)]
+        page.github.add(DEMO, replace(issue, title="Export as spreadsheet"))
+
+    board = page.refreshed()
+
+    assert cards(board["columns"]["needs_you"]) == [(DEMO, failed.number)]
+    links = {card["number"]: card["pr_url"] for card in board["columns"]["working"]}
+    assert links == {2: working.url, 12: None}
+
+
+def test_an_issue_waiting_again_after_a_failed_run_links_to_its_pull_request(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("needs-info",)))
+    page.github.add(DEMO, make_issue(2, labels=("ready-for-agent",)))
+    asked, queued = page.open_issue_pr(DEMO, 1), page.open_issue_pr(DEMO, 2)
+
+    board = page.refreshed()
+
+    [question] = board["columns"]["needs_you"]
+    assert (question["kind"], question["number"], question["pr_url"]) == ("issue", 1, asked.url)
+    assert board["columns"]["queued"][0]["pr_url"] == queued.url
+
+
+def test_a_needs_info_card_is_an_issue_card_without_a_pull_request(page: Page):
+    page.github.add(DEMO, make_issue(1, "Which format?", labels=("needs-info",)))
+
+    [card] = page.column("needs_you")
+
+    assert (card["kind"], card["title"]) == ("issue", "Which format?")
+    assert card["url"] == "https://github.com/dk2la/demo/issues/1"
+    assert card["pr_url"] is None
+
+
+def test_done_shows_open_done_issues_until_they_close(page: Page):
+    page.github.add(DEMO, make_issue(3, labels=("agent-done",)))
+    page.github.add(OTHER, make_issue(2, labels=("agent-done",)))
+    page.github.add(DEMO, make_issue(1, labels=("agent-done",), state="closed"))
+
+    assert kinds(page.column("done")) == [("issue", OTHER, 2), ("issue", DEMO, 3)]
+
+    page.github.add(OTHER, replace(page.github.issues[(OTHER, 2)], state="closed"))
+
+    assert cards(page.column("done")) == [(DEMO, 3)]
+
+
+def test_a_done_card_links_to_the_release_pr_that_carries_it(page: Page):
+    page.github.add(DEMO, make_issue(50, labels=("agent-done",)))
+    page.github.add(DEMO, make_issue(60, labels=("agent-done",)))
+    page.github.add(OTHER, make_issue(50, labels=("agent-done",)))
+    release = page.open_release(DEMO, closes=1, created_at="2026-03-01T00:00:00Z")
+
+    done = {(card["repo"], card["number"]): card["pr_url"] for card in page.column("done")}
+
+    assert done == {(DEMO, 50): release.url, (DEMO, 60): None, (OTHER, 50): None}
+
+
+def test_a_working_card_links_to_its_open_pull_request_once_it_has_one(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-in-progress",)))
+    pr = page.open_issue_pr(DEMO, 2)
+
+    first, second = page.column("working")
+
+    assert (first["kind"], first["pr_url"]) == ("issue", None)
+    assert (second["url"], second["pr_url"]) == ("https://github.com/dk2la/demo/issues/2", pr.url)
+
+
+def test_an_unreachable_repo_keeps_its_needs_you_and_done_cards(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("needs-info",)))
+    page.github.add(DEMO, make_issue(2, labels=("agent-done",)))
+    release = page.open_release(DEMO, closes=1, created_at="2026-03-01T00:00:00Z")
+    page.refreshed()
+
+    page.github.fail_on = {"find_pr"}
+    release.state = "merged"
+    page.github.add(DEMO, replace(page.github.issues[(DEMO, 2)], state="closed"))
+    board = page.refreshed()
+
+    assert reachable(board)[DEMO] is False
+    assert cards(board["columns"]["needs_you"]) == [(DEMO, release.number), (DEMO, 1)]
+    assert cards(board["columns"]["done"]) == [(DEMO, 2)]

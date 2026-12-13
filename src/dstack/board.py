@@ -1,0 +1,247 @@
+"""The board: GitHub state as columns of cards, rebuilt once per watcher pass."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from enum import IntEnum
+from pathlib import Path
+from typing import Any
+
+from dstack.config import Config
+from dstack.github import (
+    DONE,
+    FAILED,
+    IN_PROGRESS,
+    NEEDS_INFO,
+    READY,
+    GitHubError,
+    Issue,
+    GitHubReader,
+    PullRequest,
+    closed_issues,
+)
+from dstack.runs import Runs, current_stage
+from dstack.watcher import oldest_first, queue_note, resolver
+from dstack.workspace import branch_issue, branch_name
+
+COLUMNS = ("queued", "working", "needs_you", "done")
+
+
+class Group(IntEnum):
+    """Needs you, top to bottom."""
+
+    RELEASE = 0  # what is ready to ship
+    FAILED_RUN = 1  # what a failed run left behind
+    QUESTION = 2  # what was asked
+
+
+Card = dict[str, Any]
+_Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
+_Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class Board:
+    """Holds the latest snapshot of the board.
+
+    `refresh()` runs on the watcher's thread and is the only place GitHub is asked
+    anything. `snapshot()` is what the page's server reads: it returns a finished
+    snapshot that is never changed afterwards, so reading one takes no lock and can
+    never hold up a pass.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        github: GitHubReader,
+        runs_dir: Path | None = None,
+        now: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self._config = config
+        self._github = github
+        # Where the run logs are; without it no card has a run.
+        self._runs = Runs(runs_dir) if runs_dir else None
+        self._now = now
+        self._repos = list(config.repos)
+        self._cards: dict[str, dict[str, list[_Placed]]] = {}
+        self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
+        self._repo_refreshed_at: dict[str, str] = {}
+        self._refreshed_at: str | None = None
+        self._snapshot = self._build()
+
+    def snapshot(self) -> dict[str, Any]:
+        """The board as of the last refresh. Treat it as read-only."""
+        return self._snapshot
+
+    def refresh(self) -> None:
+        """Ask GitHub for every repo's cards. A repo that fails keeps the ones it had.
+
+        Every repo is tried and the snapshot is always rebuilt. An error that is not
+        GitHub's is a bug here: its repo is marked like an outage, and it is raised
+        once the snapshot is in place, for the watcher's hook to report.
+        """
+        bug: Exception | None = None
+        for repo in self._repos:
+            try:
+                cards = self._repo_cards(repo)
+            except Exception as error:  # noqa: BLE001 - one repo must not cost the others theirs
+                self._errors[repo] = str(error) or type(error).__name__
+                if not isinstance(error, GitHubError):
+                    bug = bug or error
+                continue
+            stamp = self._now().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._cards[repo] = cards
+            self._errors.pop(repo, None)
+            self._repo_refreshed_at[repo] = self._refreshed_at = stamp
+        self._snapshot = self._build()  # one assignment: readers see the old or the new
+        if bug is not None:
+            raise bug
+
+    def _repo_cards(self, repo: str) -> dict[str, list[_Placed]]:
+        github, integration = self._github, self._config.integration_branch
+        resolved = resolver(github, repo)
+
+        def issues(label: str) -> list[Issue]:
+            return oldest_first(github.list_issues(repo, label))
+
+        # One call finds every issue's pull request. A branch is matched by its issue number,
+        # so retitling the issue after its run does not lose the pull request; the branch the
+        # issue would get today wins if it has left more than one open.
+        by_issue: dict[int, list[PullRequest]] = {}
+        for pr in github.list_prs(repo, integration):
+            if (number := branch_issue(pr.head)) is not None:
+                by_issue.setdefault(number, []).append(pr)
+
+        def own_pr(issue: Issue) -> PullRequest | None:
+            found = by_issue.get(issue.number, [])
+            current = branch_name(issue.number, issue.title)
+            return next((pr for pr in found if pr.head == current), found[0] if found else None)
+
+        # A card opens the latest run of its issue, when a log of one exists.
+        runs = self._runs.latest(repo) if self._runs else {}
+
+        def run_of(issue: Issue, live: bool = False) -> _Run | None:
+            """The issue's latest run: its id, the stage it has got to, when it started."""
+            run_id = runs.get(issue.number)
+            run = self._runs.read(run_id, live=live) if self._runs and run_id else None
+            return (run["id"], current_stage(run), run["started_at"]) if run else None
+
+        def card(issue: Issue, live: bool = False, **shown: Any) -> _Placed:
+            return _card(repo, issue, run=run_of(issue, live), **shown)
+
+        # The note is the one `dstack status` prints beside the issue.
+        queued = [
+            card(issue, note=queue_note(issue, self._config.allowlist, resolved), pr=own_pr(issue))
+            for issue in issues(READY)
+        ]
+        working = [card(issue, live=True, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+
+        release = github.find_pr(repo, integration, self._config.release_branch)
+        releasing = closed_issues(release.body) if release else set()
+        needs_you: list[_Placed] = []
+        if release:
+            count = len(releasing)
+            note = f"release with {count} issue{'' if count == 1 else 's'}"
+            # The release carrying the most issues first, then the oldest.
+            order = (Group.RELEASE, -count, release.created_at)
+            needs_you.append(_pr_card(repo, release, note, order))
+        for issue in issues(FAILED):
+            if pr := own_pr(issue):
+                note = f"left open by the failed run of #{issue.number}"
+                order = (Group.FAILED_RUN, pr.created_at, pr.number)
+                needs_you.append(_pr_card(repo, pr, note, order, run=run_of(issue)))
+        needs_you += [
+            card(issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
+            for issue in issues(NEEDS_INFO)
+        ]
+
+        # A finished issue waits in the release pull request that lists it.
+        done = [
+            card(issue, pr=release if issue.number in releasing else None)
+            for issue in issues(DONE)
+        ]
+        return {"queued": queued, "working": working, "needs_you": needs_you, "done": done}
+
+    def _build(self) -> dict[str, Any]:
+        placed: dict[str, list[_Placed]] = {column: [] for column in COLUMNS}
+        for repo in self._repos:
+            for column, cards in self._cards.get(repo, {}).items():
+                placed[column] += cards
+        # Each card says where it sorts in its column. The sort is stable, so cards that tie
+        # keep the order of the repos, and within a repo the order GitHub's issues came in.
+        columns = {
+            column: [card for _, card in sorted(cards, key=lambda pair: pair[0])]
+            for column, cards in placed.items()
+        }
+        return {
+            "repos": [
+                {
+                    "name": repo,
+                    "reachable": repo not in self._errors,
+                    "error": self._errors.get(repo),
+                    "refreshed_at": self._repo_refreshed_at.get(repo),
+                }
+                for repo in self._repos
+            ],
+            "refreshed_at": self._refreshed_at,
+            "columns": columns,
+        }
+
+
+def _card(
+    repo: str,
+    issue: Issue,
+    *,
+    note: str = "",
+    pr: PullRequest | None = None,
+    order: tuple[Any, ...] | None = None,
+    run: _Run | None = None,
+) -> _Placed:
+    """An issue's card, oldest first unless `order` says otherwise.
+
+    It links to the issue, and to `pr` when the issue has one.
+    """
+    card = _face(repo, "issue", issue, pr, issue.author, note, run)
+    return order or (issue.created_at,), card
+
+
+def _pr_card(
+    repo: str, pr: PullRequest, note: str, order: tuple[Any, ...], run: _Run | None = None
+) -> _Placed:
+    """A pull request's own card: its number, title and link are the pull request's.
+
+    Its run, if it has one, is the run that opened it.
+    """
+    return order, _face(repo, "pull_request", pr, pr, "", note, run)
+
+
+def _face(
+    repo: str,
+    kind: str,
+    of: Issue | PullRequest,
+    pr: PullRequest | None,
+    author: str,
+    note: str,
+    run: _Run | None,
+) -> Card:
+    """What every card carries, whichever kind it is, so the page reads them all alike."""
+    run_id, stage, started_at = run or (None, None, None)
+    return {
+        "repo": repo,
+        "kind": kind,
+        "number": of.number,
+        "title": of.title,
+        "url": of.url,
+        "pr_url": pr.url if pr else None,
+        "author": author,
+        "note": note,
+        "created_at": of.created_at,
+        # The card's run, when it has one. The page works out the elapsed time itself.
+        "run_id": run_id,
+        "stage": stage,
+        "started_at": started_at,
+    }

@@ -1,0 +1,652 @@
+"""The log parser, as a table: a recorded event stream in, a diagram out."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dstack.runlog import LogReader, parse_log
+
+RECORDED = Path(__file__).parent / "fixtures" / "logs"
+
+# What the implement session of the recordings did: two skills, then two sub-agents
+# started from the second skill. Its shell commands and file reads are not nodes:
+# they are the commands of the node that was at work when they ran.
+IMPLEMENT_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+    ("implement-2", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-3", "agent", "Standards review of diff", "done"),
+    ("implement-4", "agent", "Spec review of diff", "done"),
+]
+IMPLEMENT_ARROWS = [
+    ("implement", "implement-1"),
+    ("implement-1", "implement-2"),
+    ("implement-2", "implement-3"),
+    ("implement-2", "implement-4"),
+]
+REVIEW_NODES = [
+    ("review", "session", "review", "done"),
+    ("review-1", "agent", "Standards review of diff", "done"),
+]
+REVIEW_ARROWS = [("review", "review-1")]
+
+
+def recorded(name: str) -> bytes:
+    return (RECORDED / f"{name}.log").read_bytes()
+
+
+def stages(diagram: dict[str, Any]) -> dict[str, str]:
+    return {stage["name"]: stage["status"] for stage in diagram["stages"]}
+
+
+def nodes(diagram: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+    return [(n["id"], n["kind"], n["label"], n["status"]) for n in diagram["nodes"]]
+
+
+def arrows(diagram: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(arrow["from"], arrow["to"]) for arrow in diagram["arrows"]]
+
+
+def commands(diagram: dict[str, Any]) -> dict[str, list[str]]:
+    """The commands of every node that ran any."""
+    return {n["id"]: n["commands"] for n in diagram["nodes"] if n["commands"]}
+
+
+def root(stage: str, status: str) -> tuple[str, str, str, str]:
+    return (stage, "session", stage, status)
+
+
+CASES: list[tuple[str, bool, dict[str, str], list[Any], list[Any], str]] = [
+    (
+        "implement-only",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*IMPLEMENT_NODES, root("review", "skipped"), root("fix", "skipped")],
+        IMPLEMENT_ARROWS,
+        "done",
+    ),
+    (
+        "implement-only",
+        True,
+        {"implement": "done", "review": "pending", "fix": "pending"},
+        [*IMPLEMENT_NODES, root("review", "pending"), root("fix", "pending")],
+        IMPLEMENT_ARROWS,
+        "running",
+    ),
+    (
+        "implement-review",
+        False,
+        {"implement": "done", "review": "done", "fix": "skipped"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "skipped")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "implement-review-fix",
+        False,
+        {"implement": "done", "review": "done", "fix": "done"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "done")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "needs-info",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [root("implement", "done"), root("review", "skipped"), root("fix", "skipped")],
+        [],
+        "needs-info",
+    ),
+    (
+        # A sub-agent that triggers a skill and starts a sub-agent of its own.
+        "nested-agents",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "done"),
+            ("implement-1", "agent", "Plan the change", "done"),
+            ("implement-2", "skill", "mattpocock-skills:research", "done"),
+            ("implement-3", "agent", "Search the docs", "done"),
+            ("implement-4", "skill", "mattpocock-skills:tdd", "done"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [
+            ("implement", "implement-1"),
+            ("implement-1", "implement-2"),
+            ("implement-2", "implement-3"),
+            ("implement-3", "implement-4"),
+        ],
+        "done",
+    ),
+    (
+        "failed-agent",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "done"),
+            ("implement-1", "agent", "Standards review of diff", "failed"),
+            ("implement-2", "agent", "Spec review of diff", "done"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [("implement", "implement-1"), ("implement", "implement-2")],
+        "done",
+    ),
+    (
+        "failed-session",
+        False,
+        {"implement": "failed", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "failed"),
+            *IMPLEMENT_NODES[1:],
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        IMPLEMENT_ARROWS,
+        "failed",
+    ),
+    (
+        # No result event, and the run is still going: the sub-agent is at work.
+        "interrupted",
+        True,
+        {"implement": "running", "review": "pending", "fix": "pending"},
+        [
+            root("implement", "running"),
+            ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+            ("implement-2", "agent", "Explore the code", "running"),
+            root("review", "pending"),
+            root("fix", "pending"),
+        ],
+        [("implement", "implement-1"), ("implement-1", "implement-2")],
+        "running",
+    ),
+    (
+        # The same log once the run is over: what never finished was interrupted.
+        "interrupted",
+        False,
+        {"implement": "failed", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "failed"),
+            ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+            ("implement-2", "agent", "Explore the code", "failed"),
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [("implement", "implement-1"), ("implement-1", "implement-2")],
+        "failed",
+    ),
+    (
+        # The review's result event is cut off mid-line.
+        "truncated",
+        False,
+        {"implement": "done", "review": "failed", "fix": "skipped"},
+        [
+            *IMPLEMENT_NODES,
+            root("review", "failed"),
+            REVIEW_NODES[1],
+            root("fix", "skipped"),
+        ],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "failed",
+    ),
+    (
+        # Stderr text, JSON that is not an object, unknown event types, misshapen events.
+        "noisy",
+        False,
+        {"implement": "done", "review": "done", "fix": "skipped"},
+        [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "skipped")],
+        [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        "empty",
+        False,
+        {"implement": "skipped", "review": "skipped", "fix": "skipped"},
+        [root("implement", "skipped"), root("review", "skipped"), root("fix", "skipped")],
+        [],
+        "unknown",
+    ),
+    (
+        "empty",
+        True,
+        {"implement": "pending", "review": "pending", "fix": "pending"},
+        [root("implement", "pending"), root("review", "pending"), root("fix", "pending")],
+        [],
+        "running",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name, live, expected_stages, expected_nodes, expected_arrows, outcome",
+    CASES,
+    ids=[f"{name}-{'live' if live else 'ended'}" for name, live, *_ in CASES],
+)
+def test_a_recorded_log_gives_its_diagram(
+    name: str,
+    live: bool,
+    expected_stages: dict[str, str],
+    expected_nodes: list[tuple[str, str, str, str]],
+    expected_arrows: list[tuple[str, str]],
+    outcome: str,
+):
+    diagram = parse_log(recorded(name), live=live)
+
+    assert stages(diagram) == expected_stages
+    assert nodes(diagram) == expected_nodes
+    assert arrows(diagram) == expected_arrows
+    assert diagram["outcome"] == outcome
+
+
+def test_every_node_says_which_stage_it_belongs_to():
+    diagram = parse_log(recorded("implement-review"))
+
+    assert {node["stage"] for node in diagram["nodes"] if node["id"].startswith("implement")} == {
+        "implement"
+    }
+    assert [node["stage"] for node in diagram["nodes"] if node["kind"] == "session"] == [
+        "implement",
+        "review",
+        "fix",
+    ]
+
+
+def test_a_stage_names_its_root_node():
+    diagram = parse_log(recorded("implement-review"))
+
+    assert [stage["root"] for stage in diagram["stages"]] == ["implement", "review", "fix"]
+
+
+def test_a_log_cut_anywhere_never_raises_and_only_ever_loses_the_tail():
+    whole = recorded("implement-review-fix")
+    full = nodes(parse_log(whole, live=True))
+
+    for end in range(0, len(whole), 97):
+        partial = [node[:3] for node in nodes(parse_log(whole[:end], live=True))]
+        partial = [node for node in partial if node[1] != "session"]
+
+        expected = [node[:3] for node in full if node[1] != "session"]
+        assert partial == expected[: len(partial)]
+
+
+def test_bytes_that_are_not_text_are_skipped():
+    damaged = b"\xff\xfe\x00 binary rubbish\n" + recorded("implement-only") + b"\x80\x81"
+
+    assert stages(parse_log(damaged)) == {
+        "implement": "done",
+        "review": "skipped",
+        "fix": "skipped",
+    }
+
+
+def test_a_session_beyond_the_third_adds_nothing():
+    extra = recorded("implement-review-fix") + recorded("needs-info")
+
+    assert nodes(parse_log(extra)) == [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "done")]
+
+
+def test_a_start_event_that_lost_its_session_name_still_opens_one_stage():
+    named = recorded("implement-only").split(b"\n", 2)[2]
+    log = b'{"type": "system", "subtype": "init"}\n' + named
+
+    assert nodes(parse_log(log)) == [
+        *IMPLEMENT_NODES,
+        root("review", "skipped"),
+        root("fix", "skipped"),
+    ]
+
+
+def test_sessions_that_name_themselves_nowhere_are_told_apart_by_their_start_events():
+    session = (
+        b'{"type": "system", "subtype": "init"}\n'
+        b'{"type": "result", "subtype": "success", "is_error": false}\n'
+    )
+
+    assert stages(parse_log(session * 2)) == {
+        "implement": "done",
+        "review": "done",
+        "fix": "skipped",
+    }
+
+
+def events(*recorded_events: dict[str, object]) -> bytes:
+    return b"\n".join(json.dumps(event).encode() for event in recorded_events)
+
+
+def session_result(session: str, answer: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "structured_output": answer,
+        "session_id": session,
+    }
+
+
+@pytest.mark.parametrize(
+    "left_blocking, outcome", [(["a bug"], "failed"), ([], "done"), (["  "], "done")]
+)
+def test_a_fix_session_that_leaves_blocking_findings_failed_the_run(
+    left_blocking: list[str], outcome: str
+):
+    diagram = parse_log(
+        events(
+            session_result("s-implement", {"status": "done", "summary": "", "questions": ""}),
+            session_result("s-review", {"blocking": ["a bug"], "minor": []}),
+            session_result(
+                "s-fix", {"unresolved_blocking": left_blocking, "unresolved_minor": ["a nit"]}
+            ),
+        )
+    )
+
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert diagram["outcome"] == outcome
+
+
+def test_an_implement_session_that_reports_anything_but_done_failed_the_run():
+    diagram = parse_log(events(session_result("s", {"status": "blocked", "summary": "stuck"})))
+
+    assert diagram["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bool):
+    late_call = call("t1", "Skill", {"skill": "tdd"})
+    diagram = parse_log(
+        events(session_result("s", {"status": "done", "summary": ""}), late_call), live=live
+    )
+
+    assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)
+
+
+IMPLEMENT_COMMANDS = {
+    "implement": ["Bash: git status"],  # before any skill: the session's own
+    "implement-1": ["Read: /work/src/app.py"],
+    "implement-2": ["StructuredOutput"],  # the main session's, not the sub-agents' started since
+    "implement-3": ["Bash: git diff develop"],
+    "implement-4": ["Bash: gh issue view 7"],
+}
+
+COMMAND_CASES: list[tuple[str, bool, dict[str, list[str]]]] = [
+    ("implement-only", False, IMPLEMENT_COMMANDS),
+    (
+        "implement-review-fix",
+        False,
+        {**IMPLEMENT_COMMANDS, "review-1": ["Bash: git diff"], "fix": ["Bash: uv run pytest"]},
+    ),
+    ("needs-info", False, {"implement": ["Bash: gh issue view 7"]}),
+    # Inside a sub-agent, a command belongs to the sub-agent until it triggers a skill.
+    ("nested-agents", False, {"implement-3": ["Bash: grep -r parse docs"]}),
+    # The log records nothing inside these sub-agents: nodes with no commands.
+    ("failed-agent", False, {}),
+    ("interrupted", True, {"implement-2": ["Bash: ls"]}),
+    ("noisy", False, {**IMPLEMENT_COMMANDS, "review-1": ["Bash: git diff"]}),
+    ("empty", False, {}),
+]
+
+
+@pytest.mark.parametrize(
+    "name, live, expected",
+    COMMAND_CASES,
+    ids=[f"{name}-{'live' if live else 'ended'}" for name, live, _ in COMMAND_CASES],
+)
+def test_a_recorded_log_gives_every_nodes_commands(
+    name: str, live: bool, expected: dict[str, list[str]]
+):
+    assert commands(parse_log(recorded(name), live=live)) == expected
+
+
+def test_every_node_has_a_command_list_even_when_it_ran_nothing():
+    diagram = parse_log(recorded("failed-agent"))
+
+    assert [node["commands"] for node in diagram["nodes"]] == [[], [], [], [], []]
+
+
+def call(
+    call_id: str, tool: object, arguments: object, parent: str | None = None
+) -> dict[str, object]:
+    block = {"type": "tool_use", "id": call_id, "name": tool, "input": arguments}
+    return {
+        "type": "assistant",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {"content": [block]},
+    }
+
+
+def test_a_nodes_commands_are_in_the_order_they_ran():
+    diagram = parse_log(
+        events(
+            call("t1", "Skill", {"skill": "tdd"}),
+            call("t2", "Bash", {"command": "uv run pytest"}),
+            call("t3", "Edit", {"file_path": "src/app.py", "old_string": "a", "new_string": "b"}),
+            call("t4", "Bash", {"command": "uv run pytest"}),
+        )
+    )
+
+    assert commands(diagram) == {
+        "implement-1": ["Bash: uv run pytest", "Edit: src/app.py", "Bash: uv run pytest"]
+    }
+
+
+def test_a_command_goes_to_the_node_last_triggered_where_it_ran():
+    diagram = parse_log(
+        events(
+            call("t1", "Skill", {"skill": "tdd"}),
+            call("t2", "Agent", {"description": "Explore"}),
+            call("t3", "Bash", {"command": "in the sub-agent"}, parent="t2"),
+            call("t4", "Bash", {"command": "in the main session"}),
+            call("t5", "Skill", {"skill": "research"}, parent="t2"),
+            call("t6", "Bash", {"command": "in the sub-agent's skill"}, parent="t2"),
+            call("t7", "Skill", {"skill": "code-review"}),
+            call("t8", "Bash", {"command": "after the second skill"}),
+            call("t9", "Bash", {"command": "in a sub-agent never seen"}, parent="lost"),
+            call("t10", "Agent", {"description": "Search"}, parent="t2"),
+            call("t11", "Bash", {"command": "in the sub-agent's sub-agent"}, parent="t10"),
+            # A skill's call id is not a sub-agent: nothing runs "inside" it.
+            call("t12", "Bash", {"command": "under a skill's call id"}, parent="t7"),
+        )
+    )
+
+    assert commands(diagram) == {
+        "implement": ["Bash: in a sub-agent never seen", "Bash: under a skill's call id"],
+        "implement-1": ["Bash: in the main session"],
+        "implement-2": ["Bash: in the sub-agent"],
+        "implement-3": ["Bash: in the sub-agent's skill"],
+        "implement-4": ["Bash: after the second skill"],
+        "implement-5": ["Bash: in the sub-agent's sub-agent"],
+    }
+
+
+@pytest.mark.parametrize(
+    "tool, arguments, line",
+    [
+        ("Bash", {"command": "git status", "description": "Show status"}, "Bash: git status"),
+        ("Read", {"file_path": "/work/a.py", "limit": 20}, "Read: /work/a.py"),
+        ("Write", {"file_path": "/work/a.py", "content": "x = 1"}, "Write: /work/a.py"),
+        ("NotebookEdit", {"notebook_path": "/work/a.ipynb"}, "NotebookEdit: /work/a.ipynb"),
+        ("Grep", {"pattern": "def parse", "path": "src"}, "Grep: def parse"),
+        ("Glob", {"pattern": "**/*.py"}, "Glob: **/*.py"),
+        ("WebSearch", {"query": "stream json"}, "WebSearch: stream json"),
+        ("WebFetch", {"url": "https://example.com", "prompt": "Sum"}, "WebFetch: https://example.com"),
+        # A command of several lines is still one line.
+        ("Bash", {"command": "cd /work &&\n  uv run\tpytest"}, "Bash: cd /work && uv run pytest"),
+        ("Bash", {"command": "echo " + "x" * 500}, "Bash: echo " + "x" * 154 + "…"),
+        # An overlong tool name is cut the same way.
+        ("mcp__" + "x" * 500, {}, "mcp__" + "x" * 74 + "…"),
+        # Nothing worth a summary: the tool's name alone.
+        ("StructuredOutput", {"status": "done"}, "StructuredOutput"),
+        ("Bash", {"command": "   "}, "Bash"),
+        ("Bash", {"command": 7}, "Bash"),
+        ("Bash", "not arguments", "Bash"),
+        ("Bash", None, "Bash"),
+    ],
+)
+def test_a_command_is_the_tools_name_and_one_line_about_its_input(
+    tool: str, arguments: object, line: str
+):
+    assert commands(parse_log(events(call("t1", tool, arguments)))) == {"implement": [line]}
+
+
+def test_a_call_that_names_no_tool_is_not_a_command():
+    diagram = parse_log(
+        events(call("t1", None, {"command": "ls"}), call("t2", ["Bash"], {}), call("t3", " ", {}))
+    )
+
+    assert commands(diagram) == {}
+
+
+def test_a_log_cut_anywhere_only_ever_loses_the_last_commands():
+    whole = recorded("implement-review-fix")
+    full = commands(parse_log(whole, live=True))
+
+    for end in range(0, len(whole), 97):
+        for node, ran in commands(parse_log(whole[:end], live=True)).items():
+            assert ran == full[node][: len(ran)]
+
+
+def read_in_pieces(data: bytes, size: int, *, live: bool = False) -> dict[str, Any]:
+    """The diagram of a log that reached the reader `size` bytes at a time."""
+    reader, consumed = LogReader(), 0
+    for end in [*range(size, len(data), size), len(data)]:
+        consumed += reader.feed(data[consumed:end])
+        reader.diagram(live=live)  # looking at a run does not change what is read next
+    return reader.diagram(live=live)
+
+
+RECORDINGS = sorted(path.stem for path in RECORDED.glob("*.log"))
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("size", [1, 7, 100, 4096])
+@pytest.mark.parametrize("name", RECORDINGS)
+def test_reading_a_log_in_pieces_gives_the_diagram_of_reading_it_at_once(
+    name: str, size: int, live: bool
+):
+    data = recorded(name)
+
+    assert read_in_pieces(data, size, live=live) == parse_log(data, live=live)
+
+
+def test_a_last_line_still_being_written_is_left_for_the_next_read():
+    first = events(call("t1", "Bash", {"command": "ls"})) + b"\n"
+    second = events(call("t2", "Bash", {"command": "pwd"})) + b"\n"
+    reader = LogReader()
+
+    consumed = reader.feed(first + second[:20])
+
+    assert consumed == len(first)
+    assert commands(reader.diagram(live=True)) == {"implement": ["Bash: ls"]}
+    reader.feed(second)
+    assert commands(reader.diagram(live=True)) == {"implement": ["Bash: ls", "Bash: pwd"]}
+
+
+def test_a_last_event_lacking_only_its_line_end_is_read_once():
+    data = events(call("t1", "Bash", {"command": "ls"})) + b"\n"
+    reader = LogReader()
+
+    consumed = reader.feed(data.rstrip(b"\n"))
+    consumed += reader.feed(data[consumed:])
+
+    assert consumed == len(data)
+    assert commands(reader.diagram()) == {"implement": ["Bash: ls"]}
+
+
+def test_a_diagram_asked_for_while_the_run_was_not_live_does_not_end_the_run():
+    reader = LogReader()
+    reader.feed(recorded("interrupted"))
+
+    assert stages(reader.diagram(live=False))["implement"] == "failed"
+    assert stages(reader.diagram(live=True))["implement"] == "running"
+
+
+def test_the_active_node_is_the_last_one_to_receive_a_command_in_the_running_stage():
+    diagram = parse_log(
+        events(
+            call("t1", "Bash", {"command": "git status"}),
+            call("t2", "Skill", {"skill": "tdd"}),
+            call("t3", "Agent", {"description": "Explore"}),
+            call("t4", "Read", {"file_path": "/work/a.py"}, parent="t3"),
+            call("t5", "Bash", {"command": "uv run pytest"}),
+        ),
+        live=True,
+    )
+
+    assert diagram["active"] == {"node": "implement-1", "command": "Bash: uv run pytest"}
+
+
+def test_a_running_stage_whose_nodes_ran_nothing_yet_has_no_active_node():
+    diagram = parse_log(events(call("t1", "Skill", {"skill": "tdd"})), live=True)
+
+    assert stages(diagram)["implement"] == "running"
+    assert diagram["active"] is None
+
+
+def test_the_active_node_moves_to_the_stage_that_is_running():
+    command = {**call("t1", "Bash", {"command": "uv run pytest"}), "session_id": "fix-session"}
+    data = recorded("implement-review") + events(command)
+
+    assert parse_log(data, live=True)["active"] == {"node": "fix", "command": "Bash: uv run pytest"}
+
+
+@pytest.mark.parametrize("name", RECORDINGS)
+def test_a_run_that_has_ended_has_no_active_node(name: str):
+    assert parse_log(recorded(name), live=False)["active"] is None
+
+
+def test_a_live_run_between_two_sessions_has_no_active_node():
+    assert parse_log(recorded("implement-review"), live=True)["active"] is None
+
+
+# ---- Real runs: logs the agent runner wrote, cut down to what the parser reads. ----
+# `real-run` is a whole run of three sessions; `real-usage-limit` is a run whose first
+# session was refused at once. Tool inputs are shortened and tool results dropped.
+
+REAL_RUN_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "skill", "mattpocock-skills:tdd", "done"),
+    ("implement-2", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-3", "agent", "Standards review of issue 17", "done"),
+    ("implement-4", "agent", "Spec review of issue 17", "done"),
+    ("review", "session", "review", "done"),
+    ("review-1", "agent", "Standards review of diff", "done"),
+    ("review-2", "agent", "Spec review of diff", "done"),
+    ("fix", "session", "fix", "done"),
+]
+
+
+def test_a_real_run_gives_its_diagram():
+    diagram = parse_log(recorded("real-run"))
+
+    assert diagram["outcome"] == "done"
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert nodes(diagram) == REAL_RUN_NODES
+    assert arrows(diagram) == [
+        ("implement", "implement-1"),
+        ("implement-1", "implement-2"),
+        ("implement-2", "implement-3"),
+        ("implement-2", "implement-4"),
+        ("review", "review-1"),
+        ("review", "review-2"),
+    ]
+
+
+def test_a_real_log_records_the_commands_run_inside_a_sub_agent():
+    """The spec's open question: the saved logs hold a sub-agent's own tool calls,
+    each naming the call that started the sub-agent, so a sub-agent has commands."""
+    diagram = parse_log(recorded("real-run"))
+
+    ran = {node["id"]: len(node["commands"]) for node in diagram["nodes"] if node["kind"] == "agent"}
+    assert ran == {"implement-3": 4, "implement-4": 5, "review-1": 6, "review-2": 7}
+    assert commands(diagram)["implement-4"][1] == "Bash: git diff HEAD~1...HEAD"
+
+
+def test_a_real_run_refused_at_its_first_request_failed_without_any_work():
+    diagram = parse_log(recorded("real-usage-limit"))
+
+    assert diagram["outcome"] == "failed"
+    assert stages(diagram) == {"implement": "failed", "review": "skipped", "fix": "skipped"}
+    assert nodes(diagram) == [root("implement", "failed"), root("review", "skipped"), root("fix", "skipped")]

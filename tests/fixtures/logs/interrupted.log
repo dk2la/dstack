@@ -1,0 +1,6 @@
+{"type": "system", "subtype": "hook_started", "hook_event": "SessionStart", "session_id": "s"}
+{"type": "system", "subtype": "init", "session_id": "s", "cwd": "/work", "model": "claude-fable-5-2"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "mattpocock-skills:tdd"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s"}
+{"type": "user", "message": {"role": "user", "content": [{"tool_use_id": "t1", "type": "tool_result", "content": "Launching skill"}]}, "parent_tool_use_id": null, "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Agent", "input": {"description": "Explore the code", "run_in_background": false, "prompt": "Do the work."}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": null, "session_id": "s"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "ls", "description": "Run it"}, "caller": {"type": "direct"}}]}, "parent_tool_use_id": "t2", "session_id": "s"}
