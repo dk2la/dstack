@@ -14,7 +14,9 @@ from typing import Protocol
 
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, READY, Issue
+from dstack.pause import clear_pause, format_reset, read_pause, write_pause
 from dstack.pipeline import Outcome
+from dstack.tasks import Task, queued_tasks
 
 _BLOCKED_BY = re.compile(r"blocked by[\s:*_]*(?:issues?\s+)?((?:#\d+(?:\s*(?:,|and)\s*)*)+)", re.IGNORECASE)
 
@@ -27,9 +29,14 @@ def blockers(body: str) -> list[int]:
     return found
 
 
+def _age(issue: Issue) -> tuple[str, int]:
+    """Where an issue stands in the order a queue is worked in."""
+    return issue.created_at, issue.number
+
+
 def oldest_first(issues: Iterable[Issue]) -> list[Issue]:
     """The order a queue is worked in."""
-    return sorted(issues, key=lambda issue: (issue.created_at, issue.number))
+    return sorted(issues, key=_age)
 
 
 def is_allowed(issue: Issue, allowlist: Iterable[str]) -> bool:
@@ -37,45 +44,57 @@ def is_allowed(issue: Issue, allowlist: Iterable[str]) -> bool:
     return issue.author.lower() in {name.lower() for name in allowlist}
 
 
+def strangers(task: Task, allowlist: Iterable[str]) -> list[Issue]:
+    """The task's issues whose authors are not on the allowlist: the spec's own first."""
+    allowed = list(allowlist)
+    return [issue for issue in (task.issue, *task.tickets) if not is_allowed(issue, allowed)]
+
+
 def open_blockers(issue: Issue, is_resolved: Callable[[int], bool]) -> Iterator[int]:
     """The issues named in the body's `Blocked by` lines that still block it, one at a time."""
     return (number for number in blockers(issue.body) if not is_resolved(number))
 
 
-def queue_note(issue: Issue, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
-    """Why a queued issue will not start yet, or "" when nothing holds it back.
+def queue_note(task: Task, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
+    """Why a queued task will not start yet, or "" when nothing holds it back.
 
-    An issue that will never start is not asked for its blockers.
+    A stranger on the spec or on any of its tickets holds back the whole spec.
+    A task that will never start is not asked for its blockers; only the spec's
+    own `Blocked by` lines gate it, those between its tickets are the session's.
     """
-    if not is_allowed(issue, allowlist):
-        return f"skipped: {issue.author} is not on the allowlist"
-    blocking = list(open_blockers(issue, is_resolved))
+    if found := strangers(task, allowlist):
+        names = [
+            issue.author if issue is task.issue else f"{issue.author} (ticket #{issue.number})"
+            for issue in found
+        ]
+        verb = "is" if len(names) == 1 else "are"
+        return f"skipped: {', '.join(names)} {verb} not on the allowlist"
+    blocking = list(open_blockers(task.issue, is_resolved))
     return "blocked by " + ", ".join(f"#{number}" for number in blocking) if blocking else ""
 
 
-def eligible_issues(
-    issues: Iterable[Issue],
+def eligible_tasks(
+    tasks: Iterable[Task],
     allowlist: Iterable[str],
     is_resolved: Callable[[int], bool],
     limit: int = 1,
-) -> list[Issue]:
-    """The issues to start now, oldest first, up to `limit`.
+) -> list[Task]:
+    """The tasks to start now, oldest first, up to `limit`.
 
     `is_resolved(n)` says whether issue #n no longer blocks others: it is
     closed or already `agent-done`.
     """
     allowed = list(allowlist)
-    picked: list[Issue] = []
-    for issue in oldest_first(issues):
+    picked: list[Task] = []
+    for task in sorted(tasks, key=lambda task: _age(task.issue)):
         if len(picked) >= limit:
             break
+        issue = task.issue
         if issue.state != "open" or READY not in issue.labels:
             continue
-        if not is_allowed(issue, allowed):
+        if queue_note(task, allowed, is_resolved):
             continue
-        if any(open_blockers(issue, is_resolved)):
-            continue
-        picked.append(issue)
+        picked.append(task)
     return picked
 
 
@@ -105,6 +124,8 @@ def watcher_lock(path: Path) -> Iterator[None]:
 class QueueGitHub(Protocol):
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
     def get_issue(self, repo: str, number: int) -> Issue | None: ...
+    def sub_issues(self, repo: str, number: int) -> list[Issue]: ...
+    def parent(self, repo: str, number: int) -> Issue | None: ...
     def set_state(self, repo: str, number: int, label: str) -> None: ...
     def comment(self, repo: str, number: int, body: str) -> None: ...
 
@@ -150,18 +171,23 @@ class Watcher:
         github: QueueGitHub,
         workspace: Clearable,
         agent: Stoppable,
-        run_issue: Callable[[str, Issue], Outcome],
+        run_task: Callable[[str, Task], Outcome],
         notifier: Reporter,
         *,
         tasks_per_repo: int = 1,
         sleep: Callable[[float], None] = time.sleep,
         on_pass_end: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.time,
+        pause_file: Path | None = None,
     ) -> None:
+        """`clock` is wall-clock time in seconds since the epoch: usage limits reset
+        at a time of day. `pause_file` keeps a pause across restarts and shows it to
+        `dstack status`."""
         self.config = config
         self.github = github
         self.workspace = workspace
         self.agent = agent
-        self.run_issue = run_issue
+        self.run_task = run_task
         self.notifier = notifier
         self.tasks_per_repo = tasks_per_repo
         self.sleep = sleep
@@ -169,6 +195,12 @@ class Watcher:
         self._tasks: dict[str, list[threading.Thread]] = {}
         self._recovered: set[str] = set()
         self._cleared = False
+        self.clock = clock
+        self.pause_file = pause_file
+        self._pause_lock = threading.Lock()
+        self._paused_until = read_pause(pause_file) if pause_file is not None else None
+        if self._paused_until is not None and self.clock() < self._paused_until:
+            self.notifier.line(self._pause_note(self._paused_until))
 
     def run(self, once: bool = False) -> None:
         """Poll until interrupted; with `once`, do one pass and finish its tasks."""
@@ -193,6 +225,8 @@ class Watcher:
             self.workspace.clear_worktrees()
             self._cleared = True
         for repo in self.config.repos:
+            if self._paused():
+                break
             try:
                 self._poll_repo(repo)
             except Exception as error:  # noqa: BLE001 - usually the network; keep watching
@@ -219,34 +253,73 @@ class Watcher:
         free = self.tasks_per_repo - len(running)
         if free <= 0:
             return
-        ready = self.github.list_issues(repo, READY)
+        tasks = queued_tasks(self.github, repo, self.github.list_issues(repo, READY))
         resolved = resolver(self.github, repo)
-        for issue in eligible_issues(ready, self.config.allowlist, resolved, limit=free):
-            self.notifier.line(f"{repo}#{issue.number} {issue.title}: starting")
+        for task in eligible_tasks(tasks, self.config.allowlist, resolved, limit=free):
+            issue = task.issue
+            kind = f" (spec, {len(task.tickets)} tickets)" if task.is_spec else ""
+            self.notifier.line(f"{repo}#{issue.number} {issue.title}{kind}: starting")
             thread = threading.Thread(
-                target=self._task, args=(repo, issue), name=f"{repo}#{issue.number}", daemon=True
+                target=self._task, args=(repo, task), name=f"{repo}#{issue.number}", daemon=True
             )
             running.append(thread)
             thread.start()
 
-    def _task(self, repo: str, issue: Issue) -> None:
+    def _task(self, repo: str, task: Task) -> None:
         try:
-            outcome = self.run_issue(repo, issue)
+            outcome = self.run_task(repo, task)
         except Exception as error:  # noqa: BLE001 - the pipeline should never raise
-            self.notifier.line(f"{repo}#{issue.number}: run crashed: {error}")
+            self.notifier.line(f"{repo}#{task.number}: run crashed: {error}")
             return
         self.notifier.outcome(outcome)
+        if outcome.paused_until is not None:
+            self._pause(outcome.paused_until)
         if not outcome.label_set:
             # GitHub was unreachable; recovery relabels the issue on a later pass.
             self._recovered.discard(repo)
 
+    def _pause(self, until: float) -> None:
+        """Start nothing in any repo until `until`, the usage window's reset."""
+        with self._pause_lock:
+            if self._paused_until is not None and self._paused_until >= until:
+                return
+            self._paused_until = until
+            if self.pause_file is not None:
+                write_pause(self.pause_file, until)
+        self.notifier.line(self._pause_note(until))
+
+    def _paused(self) -> bool:
+        """Whether the watcher is waiting for the usage window; ends the pause once it reset."""
+        with self._pause_lock:
+            until = self._paused_until
+            if until is None:
+                return False
+            if self.clock() < until:
+                return True
+            self._paused_until = None
+            if self.pause_file is not None:
+                clear_pause(self.pause_file)
+        self.notifier.line("the subscription usage window has reset: resuming")
+        return False
+
+    @staticmethod
+    def _pause_note(until: float) -> str:
+        return (
+            f"subscription usage limit hit: paused until {format_reset(until)}; "
+            "no repo starts a task until then"
+        )
+
     def _recover(self, repo: str) -> None:
-        """Issues left `agent-in-progress` by an interrupted watcher become failed."""
+        """Issues left `agent-in-progress` by an interrupted watcher become failed: a
+        spec's tickets carry the label along with the spec, so they are covered too."""
         for issue in self.github.list_issues(repo, IN_PROGRESS):
             self.github.set_state(repo, issue.number, FAILED)
+            # A ticket is retried through its spec, like `queued_tasks` reads it.
+            spec = self.github.parent(repo, issue.number)
+            where = f"to spec #{spec.number} " if spec is not None and spec.state == "open" else ""
             self.github.comment(
                 repo, issue.number,
                 "The dstack watcher was interrupted while working on this issue. "
-                "Re-add `ready-for-agent` to retry.",
+                f"Re-add `ready-for-agent` {where}to retry.",
             )  # fmt: skip
             self.notifier.line(f"{repo}#{issue.number}: was left in progress, marked {FAILED}")

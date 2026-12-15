@@ -1,5 +1,14 @@
+from dataclasses import replace
+
 from dstack.github import Issue
-from dstack.watcher import blockers, eligible_issues
+from dstack.tasks import Task
+from dstack.watcher import blockers, eligible_tasks, queue_note
+
+
+def eligible_issues(issues, allowlist, is_resolved, limit=1) -> list[Issue]:
+    """Selection over single issues: no sub-issues and no parent."""
+    tasks = [Task(issue) for issue in issues]
+    return [task.issue for task in eligible_tasks(tasks, allowlist, is_resolved, limit)]
 
 
 def ready(number: int, *, author: str = "dk2la", body: str = "", created: str = "") -> Issue:
@@ -93,3 +102,47 @@ def test_blockers_reads_lists_and_ignores_other_references():
     body = "See #4 for context.\nBlocked by #12, #13 and #14.\nBLOCKED BY #20"
 
     assert blockers(body) == [12, 13, 14, 20]
+
+
+def spec(number: int, *tickets: Issue, author: str = "dk2la", body: str = "") -> Task:
+    return Task(ready(number, author=author, body=body), tickets)
+
+
+def ticket(number: int, *, author: str = "dk2la") -> Issue:
+    return Issue(number=number, title=f"Ticket {number}", author=author)
+
+
+def test_a_spec_is_eligible_when_its_author_and_every_ticket_author_are_allowed():
+    picked = eligible_tasks([spec(1, ticket(2), ticket(3))], ["dk2la"], nothing_resolved)
+
+    assert [task.number for task in picked] == [1]
+
+
+def test_a_stranger_on_any_ticket_blocks_the_whole_spec():
+    task = spec(1, ticket(2), ticket(3, author="stranger"))
+
+    assert eligible_tasks([task], ["dk2la"], nothing_resolved) == []
+    assert queue_note(task, ["dk2la"], nothing_resolved) == (
+        "skipped: stranger (ticket #3) is not on the allowlist"
+    )
+
+
+def test_the_note_names_every_stranger_in_the_spec():
+    task = spec(1, ticket(2, author="eve"), ticket(3, author="mallory"), author="oscar")
+
+    assert queue_note(task, ["dk2la"], nothing_resolved) == (
+        "skipped: oscar, eve (ticket #2), mallory (ticket #3) are not on the allowlist"
+    )
+
+
+def test_blocked_by_on_the_spec_gates_the_whole_spec():
+    task = spec(1, ticket(2), body="Blocked by #9")
+
+    assert eligible_tasks([task], ["dk2la"], nothing_resolved) == []
+    assert queue_note(task, ["dk2la"], nothing_resolved) == "blocked by #9"
+
+
+def test_blocked_by_between_tickets_does_not_gate_the_spec():
+    task = spec(1, ticket(2), replace(ticket(3), body="Blocked by #2"))
+
+    assert [task.number for task in eligible_tasks([task], ["dk2la"], nothing_resolved)] == [1]

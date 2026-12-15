@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from dstack.workspace import Workspace, WorkspaceError, branch_name
+from dstack.workspace import Workspace, WorkspaceError, branch_issue, branch_name, spec_branch_name
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -146,3 +146,53 @@ def test_clear_worktrees_removes_everything_left_behind(workspace: Workspace):
 
     assert not worktree.exists()
     assert workspace.create_worktree("dk2la/demo", "issue-1-x", "develop").exists()
+
+
+def test_a_spec_branch_is_named_from_the_parent_issue():
+    assert spec_branch_name(6, "Spec: more text helpers") == "spec/6-spec-more-text-helpers"
+    assert branch_issue("spec/6-spec-more-text-helpers") == 6
+
+
+def test_a_spec_branch_starts_from_develop_and_is_pushed(workspace: Workspace, remote: Path):
+    worktree, reused = workspace.open_spec_branch("dk2la/demo", "spec/6-helpers", "develop")
+    assert not reused
+    assert git(worktree, "rev-parse", "HEAD") == git(remote, "rev-parse", "develop")
+    commit(worktree, "helpers.txt", "helpers")
+
+    workspace.push(worktree, "spec/6-helpers")
+
+    assert git(remote, "log", "-1", "--format=%s", "spec/6-helpers") == "helpers"
+    workspace.remove_worktree("dk2la/demo", worktree, "spec/6-helpers")
+    assert not worktree.exists()
+
+
+def test_a_rerun_continues_on_the_remote_spec_branch(workspace: Workspace, remote: Path):
+    first, _ = workspace.open_spec_branch("dk2la/demo", "spec/6-helpers", "develop")
+    commit(first, "word_count.txt", "Merge #7")
+    workspace.push(first, "spec/6-helpers")
+    workspace.remove_worktree("dk2la/demo", first, "spec/6-helpers")
+
+    again, reused = workspace.open_spec_branch("dk2la/demo", "spec/6-helpers", "develop")
+    commit(again, "initials.txt", "Merge #8")
+    workspace.push(again, "spec/6-helpers")
+
+    assert reused
+    assert git(remote, "log", "--format=%s", "develop..spec/6-helpers").split("\n") == [
+        "Merge #8",
+        "Merge #7",
+    ]
+    assert workspace.commits_ahead(again, "develop") == 2
+
+
+def test_a_spec_branch_is_never_force_pushed(workspace: Workspace, remote: Path):
+    first, _ = workspace.open_spec_branch("dk2la/demo", "spec/6-helpers", "develop")
+    commit(first, "word_count.txt", "Merge #7")
+    workspace.push(first, "spec/6-helpers")
+    workspace.remove_worktree("dk2la/demo", first, "spec/6-helpers")
+    other = workspace.create_worktree("dk2la/demo", "spec/6-helpers", "develop")
+    commit(other, "rewrite.txt", "history that drops #7")
+
+    with pytest.raises(WorkspaceError):
+        workspace.push(other, "spec/6-helpers")
+
+    assert git(remote, "log", "-1", "--format=%s", "spec/6-helpers") == "Merge #7"

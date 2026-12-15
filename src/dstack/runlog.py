@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, TypedDict
 
+from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
+
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
+# What the diagram calls each stage: the review is of the pull request, after implementation.
+STAGE_TITLES = {"implement": "implement", "review": "PR review", "fix": "fix"}
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
 LABEL_LIMIT = 80
@@ -26,6 +30,11 @@ class Node(TypedDict):
     label: str
     status: Status
     commands: list[str]  # what it ran, in order, one short line each
+    ticket: int | None  # the spec's ticket a sub-agent built or merged
+    # Sub-agents started together by one caller and at work at the same time share a
+    # group, named after its first one, and are shown side by side. Only sub-agents
+    # have one.
+    group: str | None
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -94,7 +103,11 @@ class _Stage:
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
         self.agents: dict[str, Node] = {}  # the sub-agent each call started
+        # Sub-agents run in the background: their call is answered at once, and they are
+        # done only when their task's notification arrives.
+        self.background: set[str] = set()
         self.latest_skill: dict[str | None, Node] = {}  # per context
+        self.groups: dict[str, list[Node]] = {}  # the latest group of sub-agents, per caller
         self.active: Node | None = None  # the node that last received a command
 
 
@@ -106,6 +119,8 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "label": label,
         "status": status,
         "commands": [],
+        "ticket": None,
+        "group": None,
     }
 
 
@@ -135,12 +150,21 @@ class _Run:
             for block in _blocks(event):
                 if block.get("type") == "tool_result":
                     self._result(stage, block)
+        elif kind == "system":
+            self._task(stage, event)
         elif kind == "result":
+            # The end of a turn. A session that left sub-agents at work in the background
+            # starts another turn when one of them is done; its last turn ends it. What
+            # is still running when a session has ended is shown with the session's end.
             failed = bool(event.get("is_error")) or event.get("subtype") != "success"
-            self._end(stage, "failed" if failed else "done")
+            self._set(stage, "failed" if failed else "done")
             duration = event.get("duration_ms")
-            stage.duration_ms = duration if isinstance(duration, int) else None
-            stage.answer = event.get("structured_output")
+            if isinstance(duration, int) and not isinstance(duration, bool):
+                stage.duration_ms = (stage.duration_ms or 0) + duration  # the turns' time
+            # A session answers once per turn; the pipeline reads the last answer given.
+            answer = event.get("structured_output")
+            if isinstance(answer, dict):
+                stage.answer = answer
 
     def _follow_session(self, event: dict[str, Any]) -> None:
         """Open the next stage when `event` belongs to a session not seen before.
@@ -162,6 +186,8 @@ class _Run:
             new = session != self.session
         self.session = session or self.session
         if not new:
+            if started and self.stage is not None and self.stage.status in ("done", "failed"):
+                self._set(self.stage, "running")  # the session's next turn
             return
         self.session = session
         self.sessions_seen = min(self.sessions_seen + 1, len(self.stages) + 1)
@@ -191,6 +217,10 @@ class _Run:
             label = "skill" if kind == "skill" else "sub-agent"
         label = _one_line(label)[:LABEL_LIMIT]
         node = _node(f"{stage.name}-{len(stage.nodes)}", stage.name, kind, label, "running")
+        ticket = TICKET_DESCRIPTION.match(label) if kind == "agent" else None
+        node["ticket"] = int(ticket.group(1)) if ticket else None
+        if kind == "agent":
+            self._group(stage, caller, node)
         stage.nodes.append(node)
         self.arrows.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
@@ -200,21 +230,38 @@ class _Run:
         if kind == "skill":
             stage.latest_skill[context] = node
 
+    def _group(self, stage: _Stage, caller: Node, node: Node) -> None:
+        """Put a new sub-agent beside its caller's latest ones while all of them are still
+        at work; once any of them is done, it starts a group of its own."""
+        group = stage.groups.get(caller["id"])
+        if group and all(member["status"] == "running" for member in group):
+            group.append(node)
+        else:
+            group = stage.groups[caller["id"]] = [node]
+        node["group"] = group[0]["id"]
+
     def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
         call_id = block.get("tool_use_id")
         node = stage.by_call.get(call_id) if isinstance(call_id, str) else None
-        if node is not None:
+        if node is not None and call_id not in stage.background:
             node["status"] = "failed" if block.get("is_error") else "done"
+
+    def _task(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """A sub-agent's task started or ended: what decides a background sub-agent's status."""
+        call_id = event.get("tool_use_id")
+        node = stage.agents.get(call_id) if isinstance(call_id, str) else None
+        if node is None or not isinstance(call_id, str):
+            return
+        subtype = event.get("subtype")
+        if subtype == "task_started" and event.get("is_backgrounded") is True:
+            stage.background.add(call_id)
+            node["status"] = "running"  # even if the launch was acknowledged first
+        elif subtype == "task_notification":
+            stage.background.add(call_id)  # its call's answer, if any is still to come, says less
+            node["status"] = "done" if event.get("status") == "completed" else "failed"
 
     def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
-
-    def _end(self, stage: _Stage, status: Status) -> None:
-        """The session is over: nothing in its stage is still running."""
-        self._set(stage, status)
-        for node in stage.nodes:
-            if node["status"] == "running":
-                node["status"] = status
 
     def diagram(self, live: bool) -> Diagram:
         """The run as read so far. What `live` decides is worked out for this diagram
@@ -223,9 +270,6 @@ class _Run:
         nodes: list[Node] = []
         active: dict[str, str] | None = None
         for stage in self.stages:
-            if stage.status in ("done", "failed"):
-                # A call logged after its session's result ended with the session.
-                self._end(stage, stage.status)
             status = stage.status
             if not live and status == "running":
                 status = "failed"  # interrupted
@@ -240,6 +284,7 @@ class _Run:
             stages.append(
                 {
                     "name": stage.name,
+                    "title": STAGE_TITLES[stage.name],
                     "status": status,
                     "root": stage.root["id"],
                     "duration_ms": stage.duration_ms,
@@ -259,8 +304,11 @@ class _Run:
         (the pull request, its checks, the merge) is not in the log.
 
         The sessions' answers are read the way the pipeline reads them: an implement
-        session that did not finish, or a fix session that left blocking findings,
-        failed the run even though every session ended well.
+        session that did not finish, critical PR review findings that no fix session
+        took up, or a fix session that left critical findings failed the run even though
+        every session ended well. Logs from before the PR review (an implement session
+        that reviewed its own change alone, or `blocking` findings) are read as they
+        were then.
         """
         if live:
             return "running"
@@ -268,16 +316,34 @@ class _Run:
             return "failed"
         if "done" not in statuses:
             return "unknown"
-        implement, _, fix = (stage.answer for stage in self.stages)
+        implement, review, fix = (stage.answer for stage in self.stages)
         reported = implement.get("status") if isinstance(implement, dict) else None
         if reported == "needs_info":
             return "needs-info"
         if isinstance(reported, str) and reported != "done":
             return "failed"
-        left_blocking = fix.get("unresolved_blocking") if isinstance(fix, dict) else None
-        if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
+        # A spec done with a ticket that did not land fails, as in the pipeline.
+        tickets = reported_tickets(implement)
+        if tickets is not None and not all(merged for merged, _ in tickets.values()):
             return "failed"
+        critical = review.get("critical") if isinstance(review, dict) else None
+        if _any(critical):
+            left = fix.get("unresolved_critical") if isinstance(fix, dict) else None
+            if statuses[2] != "done" or _any(left):
+                return "failed"
+        # An implement session's findings count only when it was the run's one session:
+        # with a separate review the pipeline does not read them.
+        alone = statuses[1] == "skipped"
+        for answer in ((implement, fix) if alone else (fix,)):
+            left_blocking = answer.get("unresolved_blocking") if isinstance(answer, dict) else None
+            if _any(left_blocking):
+                return "failed"
         return "done"
+
+
+def _any(findings: Any) -> bool:
+    """Whether a findings list from a session holds any finding."""
+    return isinstance(findings, list) and any(str(item).strip() for item in findings)
 
 
 def _command(tool: str, arguments: dict[str, Any]) -> str:

@@ -144,6 +144,22 @@ def test_status_shows_queue_running_and_recent_results():
     assert "agent-failed" in recent
 
 
+def test_status_shows_a_spec_with_its_ticket_count_and_not_its_tickets():
+    github = FakeGitHub(
+        make_issue(1, "Spec runs"),
+        make_issue(2, "First ticket"),
+        make_issue(3, "Second ticket", labels=(), author="stranger"),
+    )
+    github.link(DEMO, 1, 2, 3)
+
+    report = status_report(Config(repos=[DEMO]), github)
+
+    queue = report.split("Running")[0]
+    assert "#1 Spec runs  [spec, 2 tickets]" in queue
+    assert "stranger (ticket #3) is not on the allowlist" in queue
+    assert "#2 First ticket" not in queue
+
+
 def test_status_with_no_repos_says_how_to_add_one():
     assert "dstack add" in status_report(Config(), FakeGitHub())
 
@@ -341,3 +357,30 @@ def test_watch_without_ui_starts_no_server(tmp_path: Path, monkeypatch: pytest.M
     assert watcher.runs == [False]
     assert opened == []
     assert notifier.lines == [f"watching {DEMO} (every 60s)"]
+
+
+def test_status_says_the_watcher_is_paused_and_until_when(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    pause_file = tmp_path / "paused-until"
+    pause_file.write_text("1800003600\n")
+
+    report = status_report(
+        Config(repos=[DEMO]), FakeGitHub(), pause_file=pause_file, clock=lambda: 1800000000
+    )
+
+    assert "paused until 2027-01-15 09:00 UTC" in report
+    assert "usage limit" in report
+
+
+def test_status_says_nothing_of_a_pause_that_has_ended(tmp_path: Path):
+    pause_file = tmp_path / "paused-until"
+    pause_file.write_text("1800003600\n")
+
+    report = status_report(
+        Config(repos=[DEMO]), FakeGitHub(), pause_file=pause_file, clock=lambda: 1800003600
+    )
+
+    assert "paused" not in report

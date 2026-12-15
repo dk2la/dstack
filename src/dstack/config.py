@@ -11,6 +11,7 @@ from pathlib import Path
 import tomlkit
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
+DEFAULT_MODEL = "claude-opus-5-5"
 
 
 class ConfigError(Exception):
@@ -22,11 +23,17 @@ class Config:
     repos: list[str] = field(default_factory=list)
     allowlist: list[str] = field(default_factory=lambda: ["dk2la"])
     poll_interval_seconds: int = 60
-    run_timeout_minutes: int = 90
     integration_branch: str = "develop"
     release_branch: str = "master"
     implement_skill: str = "mattpocock-skills:implement"
+    implement_spec_skill: str = "mattpocock-skills:implement-spec"
     review_skill: str = "mattpocock-skills:code-review"
+    model: str = DEFAULT_MODEL  # the main session: implements a single issue or a spec
+    implement_model: str = DEFAULT_MODEL  # subagents that build a spec's tickets
+    # The review inside implementation (a subagent, for a single issue and a spec) and the PR review
+    review_model: str = DEFAULT_MODEL
+    # The PR fix session, and the subagent that fixes the review inside implementation
+    fix_model: str = DEFAULT_MODEL
 
 
 def project_root() -> Path:

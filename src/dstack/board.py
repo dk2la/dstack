@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
@@ -22,6 +23,8 @@ from dstack.github import (
     closed_issues,
 )
 from dstack.runs import Runs, current_stage
+from dstack.spec_progress import SpecProgress
+from dstack.tasks import Task, queued_tasks
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -39,6 +42,14 @@ class Group(IntEnum):
 Card = dict[str, Any]
 _Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
+
+
+@dataclass(frozen=True)
+class _Spec:
+    """A spec card's progress."""
+
+    tickets: int  # the spec's open tickets
+    merged: int | None  # how many of them its latest run has merged, when it has a log
 
 
 def _utc_now() -> datetime:
@@ -65,6 +76,8 @@ class Board:
         self._github = github
         # Where the run logs are; without it no card has a run.
         self._runs = Runs(runs_dir) if runs_dir else None
+        self._runs_dir = runs_dir
+        self._progress = SpecProgress()
         self._now = now
         self._repos = list(config.repos)
         self._cards: dict[str, dict[str, list[_Placed]]] = {}
@@ -105,8 +118,10 @@ class Board:
         github, integration = self._github, self._config.integration_branch
         resolved = resolver(github, repo)
 
-        def issues(label: str) -> list[Issue]:
-            return oldest_first(github.list_issues(repo, label))
+        def tasks(label: str) -> list[Task]:
+            """The label's specs and single issues. A spec's tickets carry its labels, but
+            only the spec gets a card: a ticket has none of its own in any column."""
+            return queued_tasks(github, repo, oldest_first(github.list_issues(repo, label)))
 
         # One call finds every issue's pull request. A branch is matched by its issue number,
         # so retitling the issue after its run does not lose the pull request; the branch the
@@ -130,15 +145,27 @@ class Board:
             run = self._runs.read(run_id, live=live) if self._runs and run_id else None
             return (run["id"], current_stage(run), run["started_at"]) if run else None
 
-        def card(issue: Issue, live: bool = False, **shown: Any) -> _Placed:
-            return _card(repo, issue, run=run_of(issue, live), **shown)
+        def spec_of(task: Task) -> _Spec | None:
+            """A spec's ticket count, and how many its latest run has merged so far."""
+            if not task.is_spec:
+                return None
+            run_id, merged = runs.get(task.number), None
+            if self._runs_dir and run_id:
+                merged = self._progress.merged(self._runs_dir / run_id)
+            numbers = {ticket.number for ticket in task.tickets}
+            return _Spec(len(numbers), None if merged is None else len(merged & numbers))
+
+        def card(task: Task, live: bool = False, **shown: Any) -> _Placed:
+            run = run_of(task.issue, live)
+            return _card(repo, task.issue, run=run, spec=spec_of(task), **shown)
 
         # The note is the one `dstack status` prints beside the issue.
         queued = [
-            card(issue, note=queue_note(issue, self._config.allowlist, resolved), pr=own_pr(issue))
-            for issue in issues(READY)
-        ]
-        working = [card(issue, live=True, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
+            card(task, note=queue_note(task, self._config.allowlist, resolved),
+                 pr=own_pr(task.issue))
+            for task in tasks(READY)
+        ]  # fmt: skip
+        working = [card(task, live=True, pr=own_pr(task.issue)) for task in tasks(IN_PROGRESS)]
 
         release = github.find_pr(repo, integration, self._config.release_branch)
         releasing = closed_issues(release.body) if release else set()
@@ -149,20 +176,24 @@ class Board:
             # The release carrying the most issues first, then the oldest.
             order = (Group.RELEASE, -count, release.created_at)
             needs_you.append(_pr_card(repo, release, note, order))
-        for issue in issues(FAILED):
-            if pr := own_pr(issue):
-                note = f"left open by the failed run of #{issue.number}"
+        for task in tasks(FAILED):
+            if pr := own_pr(task.issue):
+                note = f"left open by the failed run of #{task.number}"
                 order = (Group.FAILED_RUN, pr.created_at, pr.number)
-                needs_you.append(_pr_card(repo, pr, note, order, run=run_of(issue)))
+                run = run_of(task.issue)
+                needs_you.append(_pr_card(repo, pr, note, order, run=run, spec=spec_of(task)))
+            elif task.is_spec:
+                # A failed spec is still one card, with how far its run got.
+                order = (Group.FAILED_RUN, task.issue.created_at, task.number)
+                needs_you.append(card(task, note=f"the run of #{task.number} failed", order=order))
         needs_you += [
-            card(issue, pr=own_pr(issue), order=(Group.QUESTION, issue.created_at))
-            for issue in issues(NEEDS_INFO)
+            card(task, pr=own_pr(task.issue), order=(Group.QUESTION, task.issue.created_at))
+            for task in tasks(NEEDS_INFO)
         ]
 
         # A finished issue waits in the release pull request that lists it.
         done = [
-            card(issue, pr=release if issue.number in releasing else None)
-            for issue in issues(DONE)
+            card(task, pr=release if task.number in releasing else None) for task in tasks(DONE)
         ]
         return {"queued": queued, "working": working, "needs_you": needs_you, "done": done}
 
@@ -200,23 +231,29 @@ def _card(
     pr: PullRequest | None = None,
     order: tuple[Any, ...] | None = None,
     run: _Run | None = None,
+    spec: _Spec | None = None,
 ) -> _Placed:
     """An issue's card, oldest first unless `order` says otherwise.
 
     It links to the issue, and to `pr` when the issue has one.
     """
-    card = _face(repo, "issue", issue, pr, issue.author, note, run)
+    card = _face(repo, "issue", issue, pr, issue.author, note, run, spec)
     return order or (issue.created_at,), card
 
 
 def _pr_card(
-    repo: str, pr: PullRequest, note: str, order: tuple[Any, ...], run: _Run | None = None
+    repo: str,
+    pr: PullRequest,
+    note: str,
+    order: tuple[Any, ...],
+    run: _Run | None = None,
+    spec: _Spec | None = None,
 ) -> _Placed:
     """A pull request's own card: its number, title and link are the pull request's.
 
-    Its run, if it has one, is the run that opened it.
+    Its run, if it has one, is the run that opened it, and its spec the one that run worked.
     """
-    return order, _face(repo, "pull_request", pr, pr, "", note, run)
+    return order, _face(repo, "pull_request", pr, pr, "", note, run, spec)
 
 
 def _face(
@@ -227,6 +264,7 @@ def _face(
     author: str,
     note: str,
     run: _Run | None,
+    spec: _Spec | None = None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
     run_id, stage, started_at = run or (None, None, None)
@@ -244,4 +282,8 @@ def _face(
         "run_id": run_id,
         "stage": stage,
         "started_at": started_at,
+        # A spec's card: how many tickets it has, and how many its run has merged so far
+        # (None when no run of it has a log). A single issue's card has neither.
+        "tickets": spec.tickets if spec else None,
+        "merged": spec.merged if spec else None,
     }
