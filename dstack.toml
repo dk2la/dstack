@@ -29,9 +29,11 @@ review_skill = "mattpocock-skills:code-review"
 # have no time limit; only waiting for CI gives up, after 30 minutes.
 # The main session, which implements a single issue or drives a spec.
 model = "claude-opus-5-5"
-# The subagents that build a spec's tickets and merge them.
+# The subagents that build a spec's tickets and merge them into the spec branch.
 implement_model = "claude-opus-5-5"
-# Every review: the one inside implementation and the pull request review.
+# The pull request review, and a spec's code review subagents inside implementation.
+# (A single issue's own review runs inside its session, on `model`.)
 review_model = "claude-opus-5-5"
-# The fixes after a review, including the fix of critical pull request findings.
+# The fix of critical pull request findings, and the subagent that fixes a spec's
+# code review findings.
 fix_model = "claude-opus-5-5"
