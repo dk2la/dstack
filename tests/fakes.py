@@ -8,6 +8,7 @@ from typing import Any
 
 from dstack.agent import AgentRun
 from dstack.github import LABELS, CiResult, GitHubError, Issue, PullRequest
+from dstack.workspace import SpecBranch
 
 
 def make_issue(number: int = 7, title: str = "Add CSV export", **fields: Any) -> Issue:
@@ -170,6 +171,8 @@ class FakeWorkspace:
         self.fail_push = False
         self.kept_branches: list[str] = []
         self.spec_branches: list[str] = []
+        self.remote_branches: set[str] = set()  # branches pushed to the remote
+        self.reused: list[str] = []  # spec branches a run continued from the remote
 
     def create_worktree(self, repo: str, branch: str, base: str) -> Path:
         if self.fail_create:
@@ -182,9 +185,12 @@ class FakeWorkspace:
         self.created.append((repo, branch, base))
         return path
 
-    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path:
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> SpecBranch:
         self.spec_branches.append(branch)
-        return self.create_worktree(repo, branch, base)
+        reused = branch in self.remote_branches
+        if reused:
+            self.reused.append(branch)
+        return SpecBranch(self.create_worktree(repo, branch, base), reused)
 
     def commits_ahead(self, worktree: Path, base: str) -> int:
         return self.commits
@@ -195,6 +201,7 @@ class FakeWorkspace:
 
             raise WorkspaceError("network is unreachable")
         self.pushed.append(branch)
+        self.remote_branches.add(branch)
 
     def remove_worktree(
         self, repo: str, worktree: Path, branch: str, keep_branch: bool = False

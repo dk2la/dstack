@@ -775,3 +775,127 @@ def test_a_spec_never_pushes_or_merges_into_master(spec: SpecWorld):
 
     assert set(spec.workspace.pushed) == {SPEC_BRANCH}
     assert [pr.base for pr in spec.github.prs if pr.state == "merged"] == ["develop"]
+
+
+# -- spec failures and reruns -------------------------------------------------
+def test_a_spec_with_a_failed_ticket_pushes_what_landed_and_lists_landed_and_failed(
+    spec: SpecWorld,
+):
+    spec.agent.spec = spec_done(7, 9, failed=(8,))
+
+    outcome = spec.run()
+
+    assert outcome.status == "failed"
+    assert spec.workspace.pushed == [SPEC_BRANCH]
+    assert spec.github.prs == []
+    comment = spec.github.comments[6][-1]
+    assert f"Landed on `{SPEC_BRANCH}`: #7, #9" in comment
+    assert "Not landed: #8 (tests fail)" in comment
+    assert str(outcome.log_path) in comment
+    for number in (6, 7, 8, 9):
+        assert spec.github.labels(number) == ("agent-failed",)
+
+
+def test_a_failed_ticket_leaves_the_spec_pr_of_an_earlier_run_open(spec: SpecWorld):
+    earlier = spec.github.create_pr(REPO, SPEC_BRANCH, "develop", "More text helpers (#6)", "")
+    spec.agent.spec = spec_done(7, 9, failed=(8,))
+
+    outcome = spec.run()
+
+    assert outcome.pr_url == earlier.url
+    assert spec.github.pr(SPEC_BRANCH).state == "open"
+    assert len(spec.github.prs) == 1
+    assert f"Pull request (left open): {earlier.url}" in spec.github.comments[6][-1]
+    assert spec.workspace.pushed == [SPEC_BRANCH]
+
+
+
+def test_a_rerun_continues_on_the_spec_branch_and_redoes_only_the_unfinished_tickets(
+    spec: SpecWorld,
+):
+    spec.agent.spec = spec_done(7, 9, failed=(8,))
+    spec.run()
+    spec.agent.spec = spec_done(7, 8, 9)
+
+    outcome = spec.run()
+
+    assert outcome.status == "done"
+    assert spec.workspace.reused == [SPEC_BRANCH]
+    prompts = [s.prompt for s in spec.agent.sessions if "tickets" in s.schema["properties"]]
+    assert "already exists" not in prompts[0]
+    assert f"`{SPEC_BRANCH}` already exists" in prompts[1]
+    assert "Tickets already merged into it: #7, #9" in prompts[1]
+    assert "Build only the unfinished tickets: #8" in prompts[1]
+    assert spec.github.pr(SPEC_BRANCH).state == "merged"
+    for number in (6, 7, 8, 9):
+        assert spec.github.labels(number) == ("agent-done",)
+
+
+def test_tickets_kept_from_an_earlier_run_count_as_merged(spec: SpecWorld):
+    spec.agent.spec = spec_done(7, 9, failed=(8,))
+    spec.run()
+    spec.agent.spec = spec_done(8)
+
+    outcome = spec.run()
+
+    assert outcome.status == "done"
+
+
+def test_a_fresh_spec_branch_ignores_an_old_landed_list(spec: SpecWorld):
+    spec.github.comments[6] = [f"The agent run failed: x\n\nLanded on `{SPEC_BRANCH}`: #7"]
+    spec.agent.spec = spec_done(8, 9)
+
+    outcome = spec.run()
+
+    assert outcome.status == "failed"
+    assert "already exists" not in spec.agent.session("implement").prompt
+    assert "Not landed: #7" in spec.github.comments[6][-1]
+
+
+def test_a_rerun_without_a_landed_list_asks_the_session_to_check_the_branch(spec: SpecWorld):
+    spec.workspace.remote_branches.add(SPEC_BRANCH)
+
+    spec.run()
+
+    prompt = spec.agent.session("implement").prompt
+    assert f"`{SPEC_BRANCH}` already exists" in prompt
+    assert "check its history" in prompt
+
+
+def test_only_an_allowlisted_comment_names_the_landed_tickets(spec: SpecWorld):
+    spec.workspace.remote_branches.add(SPEC_BRANCH)
+    spec.github.stranger_comments = [("stranger", f"Landed on `{SPEC_BRANCH}`: #7, #8, #9")]
+    spec.agent.spec = spec_done(8, 9)
+
+    outcome = spec.run()
+
+    assert outcome.status == "failed"
+    assert "Tickets already merged into it" not in spec.agent.session("implement").prompt
+
+
+def test_red_ci_on_a_spec_pr_leaves_it_open_and_fails_the_spec(spec: SpecWorld):
+    spec.github.ci = "red"
+
+    outcome = spec.run()
+
+    pr = spec.github.pr(SPEC_BRANCH)
+    assert (outcome.status, pr.state) == ("failed", "open")
+    for number in (6, 7, 8, 9):
+        assert spec.github.labels(number) == ("agent-failed",)
+    comment = spec.github.comments[6][-1]
+    assert "CI failed" in comment
+    assert f"Pull request (left open): {pr.url}" in comment
+    assert f"Landed on `{SPEC_BRANCH}`: #7, #8, #9" in comment
+
+
+def test_a_failed_spec_says_a_rerun_continues_from_the_spec_branch(spec: SpecWorld):
+    spec.agent.spec = spec_done(7, failed=(8, 9), status="failed", summary="#8 kept failing.")
+
+    spec.run()
+
+    comment = spec.github.comments[6][-1]
+    assert "Not landed: #8 (tests fail), #9 (tests fail)" in comment
+    assert (
+        f"Re-add `ready-for-agent` to the spec to continue on `{SPEC_BRANCH}`: "
+        "the tickets that landed are kept and only the others are redone."
+    ) in comment
