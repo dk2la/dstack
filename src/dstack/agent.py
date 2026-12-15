@@ -14,8 +14,10 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 @dataclass
@@ -32,6 +34,10 @@ class AgentRun:
 # How long to wait when a usage-limit result names no reset time.
 UNREPORTED_RESET_SECONDS = 60 * 60
 _LIMIT_TEXT = re.compile(r"usage limit reached(?:\|(\d+))?|hit your limit", re.IGNORECASE)
+# "You've hit your limit · resets 3pm (Europe/Berlin)": a time of day, the zone optional.
+_RESETS_AT = re.compile(
+    r"resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?", re.IGNORECASE
+)
 
 
 class Agent:
@@ -175,4 +181,34 @@ def _usage_limit(result: dict[str, Any], rejected_until: float | None) -> float 
         return float(match.group(1))
     if rejected_until is not None:
         return rejected_until
+    named = _named_reset(str(result.get("result") or ""), time.time())
+    if named is not None:
+        return named
     return time.time() + UNREPORTED_RESET_SECONDS
+
+
+def _named_reset(text: str, now: float) -> float | None:
+    """The first time after `now` at the time of day the limit message names ("resets
+    3pm (Europe/Berlin)"), in that zone or, when it names none, in local time."""
+    found = _RESETS_AT.search(text)
+    if found is None:
+        return None
+    hour, minute = int(found[1]), int(found[2] or 0)
+    meridiem = (found[3] or "").lower()
+    if meridiem:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if meridiem == "pm" else 0)
+    if hour > 23 or minute > 59:
+        return None
+    zone: tzinfo | None = None
+    if found[4]:
+        try:
+            zone = ZoneInfo(found[4].strip())
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = None
+    # Naive when no zone is named: naive datetimes are local time, DST included.
+    reset = datetime.fromtimestamp(now, zone).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if reset.timestamp() <= now:
+        reset += timedelta(days=1)
+    return reset.timestamp()

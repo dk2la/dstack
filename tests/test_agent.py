@@ -167,6 +167,30 @@ def test_takes_the_reset_time_from_the_result_text(fake_claude, tmp_path: Path):
     assert run.usage_limit_resets_at == 1800000000
 
 
+@pytest.mark.parametrize(
+    ("text", "utc_time_of_day"),
+    [
+        ("You've hit your limit · resets 3pm (Asia/Tokyo)", 6 * 3600),
+        ("You've hit your limit · resets 3:30pm (UTC)", 15 * 3600 + 30 * 60),
+        ("You've hit your limit · resets 9am", 9 * 3600),  # local time, here UTC
+    ],
+)
+def test_takes_the_reset_time_from_the_hit_your_limit_wording(
+    fake_claude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, utc_time_of_day: int
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    agent = fake_claude(result_line(is_error=True, result=text))
+    before = time.time()
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    resets = run.usage_limit_resets_at
+    assert resets is not None
+    assert before < resets <= before + 24 * 3600  # the next such time, not a past one
+    assert resets % (24 * 3600) == utc_time_of_day
+
+
 def test_an_allowed_rate_limit_event_is_not_a_usage_limit(fake_claude, tmp_path: Path):
     agent = fake_claude(
         "print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info':"
