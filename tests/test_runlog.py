@@ -546,6 +546,107 @@ def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bo
     assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)
 
 
+def tickets(diagram: dict[str, Any]) -> dict[str, int]:
+    """The ticket number of every node that worked on one ticket."""
+    return {n["id"]: n["ticket"] for n in diagram["nodes"] if n["ticket"] is not None}
+
+
+TICKET_CASES: list[tuple[str, dict[str, int]]] = [
+    (
+        "spec-run",
+        {
+            "implement-1": 7, "implement-2": 8, "implement-3": 9,  # the implementers
+            "implement-7": 9, "implement-8": 8, "implement-9": 7,  # their mergers
+            "implement-10": 10, "implement-12": 10,
+        },
+    ),
+    (
+        "spec-run-early-result",
+        {
+            "implement-1": 7, "implement-2": 8, "implement-3": 9,
+            "implement-7": 8, "implement-8": 9, "implement-9": 7,
+            "implement-10": 10, "implement-12": 10,
+        },
+    ),
+    # Sub-agents of a single issue run, or not named after a ticket: none.
+    ("implement-review-fix", {}),
+    ("parallel-background", {}),
+]
+
+
+@pytest.mark.parametrize("name, expected", TICKET_CASES, ids=[name for name, _ in TICKET_CASES])
+def test_a_ticket_sub_agent_says_which_ticket_it_worked_on(name: str, expected: dict[str, int]):
+    assert tickets(parse_log(recorded(name))) == expected
+
+
+def test_only_a_description_that_starts_with_the_ticket_names_one():
+    log = events(
+        call("t1", "Agent", {"description": "Ticket #12: x"}),
+        call("t2", "Agent", {"description": "Merge #3: y"}),
+        call("t3", "Agent", {"description": "Look at ticket #12"}),
+        call("t4", "Agent", {"description": "Ticket #: x"}),
+        call("t5", "Skill", {"skill": "Ticket #5: odd"}),
+    )
+
+    assert tickets(parse_log(log)) == {"implement-1": 12, "implement-2": 3}
+
+
+def side_by_side(diagram: dict[str, Any]) -> list[list[str]]:
+    """The sub-agents shown side by side, in groups of more than one."""
+    groups: dict[str, list[str]] = {}
+    for node in diagram["nodes"]:
+        if node["group"] is not None:
+            groups.setdefault(node["group"], []).append(node["id"])
+    return [members for members in groups.values() if len(members) > 1]
+
+
+def ids(stage: str, *numbers: int) -> list[str]:
+    return [f"{stage}-{n}" for n in numbers]
+
+
+SIDE_BY_SIDE_CASES: list[tuple[str, list[list[str]]]] = [
+    # #7, #8 and #9 started together; each merge, #10 and the fixer ran with no
+    # sibling at work; the two reviewers ran together.
+    ("spec-run", [ids("implement", 1, 2, 3), ids("implement", 14, 15)]),
+    ("spec-run-early-result", [ids("implement", 1, 2, 3), ids("implement", 14, 15)]),
+    ("parallel-foreground", [ids("implement", *range(1, 13))]),
+    ("parallel-background", [ids("implement", 1, 2, 3, 4)]),
+    # Logs of single issue runs: the two reviewers of a code review ran together.
+    ("implement-only", [ids("implement", 3, 4)]),
+    ("real-run", [ids("implement", 3, 4), ids("review", 1, 2)]),
+    # A sub-agent that starts one of its own is not beside it.
+    ("nested-agents", []),
+]
+
+
+@pytest.mark.parametrize(
+    "name, expected", SIDE_BY_SIDE_CASES, ids=[name for name, _ in SIDE_BY_SIDE_CASES]
+)
+def test_sub_agents_that_ran_at_the_same_time_are_side_by_side(
+    name: str, expected: list[list[str]]
+):
+    assert side_by_side(parse_log(recorded(name))) == expected
+
+
+def test_a_sub_agent_started_once_one_of_its_siblings_finished_is_not_beside_them():
+    log = events(
+        call("t1", "Agent", {"description": "A"}),
+        call("t2", "Agent", {"description": "B"}),
+        {"type": "user", "session_id": "s",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+        call("t3", "Agent", {"description": "C"}),  # B is still at work
+        call("t4", "Agent", {"description": "D"}),
+    )
+
+    assert side_by_side(parse_log(log)) == [ids("implement", 1, 2), ids("implement", 3, 4)]
+
+
+def test_only_sub_agents_are_ever_side_by_side():
+    diagram = parse_log(recorded("spec-run"))
+
+    assert {n["kind"] for n in diagram["nodes"] if n["group"] is not None} == {"agent"}
+
+
 def first_lines(name: str, count: int) -> bytes:
     """A recorded log as it stood while being written: its first `count` events."""
     return b"".join(recorded(name).splitlines(keepends=True)[:count])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Literal, TypedDict
 
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
@@ -15,6 +16,9 @@ COMMAND_LIMIT = 160
 # The argument that says what a command did, the first one a call has: the shell
 # command, the file, the search pattern.
 SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path", "query", "url")
+# How a spec run names the sub-agents that build and merge one ticket: the description
+# dstack's prompt asks for starts "Ticket #7: " or "Merge #7: ".
+TICKET_DESCRIPTION = re.compile(r"(?:Ticket|Merge) #(\d+):")
 
 Diagram = dict[str, Any]
 Status = Literal["pending", "running", "done", "failed", "skipped"]
@@ -28,6 +32,11 @@ class Node(TypedDict):
     label: str
     status: Status
     commands: list[str]  # what it ran, in order, one short line each
+    ticket: int | None  # the spec's ticket a sub-agent built or merged
+    # Sub-agents started together by one caller and at work at the same time share a
+    # group, named after its first one, and are shown side by side. Only sub-agents
+    # have one.
+    group: str | None
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -100,6 +109,7 @@ class _Stage:
         # done only when their task's notification arrives.
         self.background: set[str] = set()
         self.latest_skill: dict[str | None, Node] = {}  # per context
+        self.groups: dict[str, list[Node]] = {}  # the latest group of sub-agents, per caller
         self.active: Node | None = None  # the node that last received a command
 
 
@@ -111,6 +121,8 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "label": label,
         "status": status,
         "commands": [],
+        "ticket": None,
+        "group": None,
     }
 
 
@@ -207,6 +219,10 @@ class _Run:
             label = "skill" if kind == "skill" else "sub-agent"
         label = _one_line(label)[:LABEL_LIMIT]
         node = _node(f"{stage.name}-{len(stage.nodes)}", stage.name, kind, label, "running")
+        ticket = TICKET_DESCRIPTION.match(label) if kind == "agent" else None
+        node["ticket"] = int(ticket.group(1)) if ticket else None
+        if kind == "agent":
+            self._group(stage, caller, node)
         stage.nodes.append(node)
         self.arrows.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
@@ -215,6 +231,16 @@ class _Run:
                 stage.agents[call_id] = node
         if kind == "skill":
             stage.latest_skill[context] = node
+
+    def _group(self, stage: _Stage, caller: Node, node: Node) -> None:
+        """Put a new sub-agent beside its caller's latest ones while all of them are still
+        at work; once any of them is done, it starts a group of its own."""
+        group = stage.groups.get(caller["id"])
+        if group and all(member["status"] == "running" for member in group):
+            group.append(node)
+        else:
+            group = stage.groups[caller["id"]] = [node]
+        node["group"] = group[0]["id"]
 
     def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
         call_id = block.get("tool_use_id")
