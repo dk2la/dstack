@@ -331,7 +331,7 @@ def test_after_the_reset_the_watcher_starts_the_next_tasks_in_new_sessions(tmp_p
 
     assert world.github.labels(2) == ("agent-done",)
     assert world.github.labels(3, OTHER) == ("agent-done",)
-    assert len(world.agent.sessions) == 3
+    assert world.agent.phases().count("implement") == 3
     assert any("resuming" in line for line in world.notifier.lines)
 
 
