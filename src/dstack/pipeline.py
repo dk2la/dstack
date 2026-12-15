@@ -26,7 +26,7 @@ from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.pause import format_reset
 from dstack.tasks import Task
-from dstack.workspace import branch_name, spec_branch_name
+from dstack.workspace import SpecBranch, branch_name, spec_branch_name
 
 IMPLEMENT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -113,7 +113,7 @@ class WorkspacePort(Protocol):
     ) -> None: ...
 
 
-    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path: ...
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> SpecBranch: ...
 
 
 class AgentPort(Protocol):
@@ -216,6 +216,14 @@ class _Run:
         self.pr: PullRequest | None = None
         self.unpushed = False
         self._text: str | None = None
+        # A spec's tickets merged into the spec branch, and why others were not.
+        self.landed: set[int] = set()
+        self.notes: dict[int, str] = {}
+        # On a rerun that continues an earlier run's spec branch: the tickets that
+        # run left on it, or None when they are not known.
+        self.kept: set[int] | None = None
+        self.reused = False
+        self._comments: dict[int, list[tuple[str, str]]] = {}
 
     # -- the happy path -----------------------------------------------------
     def work(self) -> Outcome:
@@ -235,12 +243,14 @@ class _Run:
                 github.set_state(self.repo, issue.number, NEEDS_INFO)
             return self._outcome("needs-info", "the agent asked for more information")
         summary = implemented.get("summary") or "no explanation given"
+        if self.task.is_spec:
+            self._read_tickets(implemented)
         if status == "in_progress":
             raise _Failed(f"the session ended before it finished: {summary}")
         if status != "done":
             raise _Failed(f"the agent could not finish: {summary}")
         if self.task.is_spec:
-            self._check_merged(implemented)
+            self._check_merged()
 
         pr = self.open_pr(_pr_body(self.task, implemented))
         self.review_and_fix(pr)
@@ -255,31 +265,54 @@ class _Run:
         """A spec: one main session with implement-spec on the spec branch; its
         subagents run on the models of their roles."""
         config = self.p.config
-        self.worktree = self.p.workspace.open_spec_branch(self.repo, self.branch, self.base)
+        self.worktree, self.reused = self.p.workspace.open_spec_branch(
+            self.repo, self.branch, self.base
+        )
+        if self.reused:
+            self.kept = self._landed_last_time()
+            self.landed |= self.kept or set()
         return self._session(
             self._spec_prompt(), SPEC_SCHEMA, config.model,
             agents=_subagent_types(config), system_prompt=_tracker_rules(self.repo),
         ).output  # fmt: skip
 
-    def _check_merged(self, implemented: dict[str, Any]) -> None:
-        """A finished spec has every ticket merged into the spec branch."""
+    def _landed_last_time(self) -> set[int] | None:
+        """The tickets an earlier run left on the spec branch, from the newest
+        failure comment that lists them."""
+        line = re.compile(rf"^Landed on `{re.escape(self.branch)}`: (.*)$", re.MULTILINE)
+        tickets = {ticket.number for ticket in self.task.tickets}
+        for _, body in reversed(self._allowed_comments(self.issue)):
+            found = line.search(body)
+            if found:
+                return {int(n) for n in re.findall(r"#(\d+)", found.group(1))} & tickets
+        return None
+
+    def _read_tickets(self, implemented: dict[str, Any]) -> None:
+        """Which tickets the spec session merged into the spec branch."""
         reported = implemented.get("tickets")
-        merged: set[int] = set()
-        notes: dict[int, str] = {}
-        if isinstance(reported, list):
-            for entry in reported:
-                if not isinstance(entry, dict) or not isinstance(entry.get("number"), int):
-                    continue
-                if entry.get("merged") is True:
-                    merged.add(entry["number"])
-                elif entry.get("note"):
-                    notes[entry["number"]] = str(entry["note"])
-        missing = [ticket.number for ticket in self.task.tickets if ticket.number not in merged]
+        if not isinstance(reported, list):
+            return
+        for entry in reported:
+            if not isinstance(entry, dict) or not isinstance(entry.get("number"), int):
+                continue
+            if entry.get("merged") is True:
+                self.landed.add(entry["number"])
+            elif entry.get("note"):
+                self.notes[entry["number"]] = str(entry["note"])
+
+    def _not_landed(self) -> list[int]:
+        return [ticket.number for ticket in self.task.tickets if ticket.number not in self.landed]
+
+    def _listed(self, numbers: list[int]) -> str:
+        return ", ".join(
+            f"#{n} ({self.notes[n]})" if n in self.notes else f"#{n}" for n in numbers
+        )
+
+    def _check_merged(self) -> None:
+        """A finished spec has every ticket merged into the spec branch."""
+        missing = self._not_landed()
         if missing:
-            listed = ", ".join(
-                f"#{n} ({notes[n]})" if n in notes else f"#{n}" for n in missing
-            )
-            raise _Failed(f"tickets not merged into the spec branch: {listed}")
+            raise _Failed(f"tickets not merged into the spec branch: {self._listed(missing)}")
 
     # The post-implementation stage: PR, PR review, critical-only fix, CI, merge.
     # Each step is its own method so a spec run can drive the same steps.
@@ -382,7 +415,21 @@ class _Run:
                     self.unpushed, pushed = False, True
             except Exception:  # noqa: BLE001 - the commits stay in dstack's clone
                 pass
-        lines = [f"The agent run failed: {reason}", "", f"Log: `{self.log_path}`"]
+        if pr is None and self.task.is_spec:
+            # The spec branch outlives a failed run, and so does its PR: name it.
+            try:
+                pr = github.find_pr(self.repo, self.branch, self.base)
+            except Exception:  # noqa: BLE001
+                pass
+            self.pr = self.pr or pr
+        lines = [f"The agent run failed: {reason}", ""]
+        if self.task.is_spec:
+            landed = [t.number for t in self.task.tickets if t.number in self.landed]
+            lines.append(f"Landed on `{self.branch}`: {self._listed(landed) or 'none'}")
+            if self._not_landed():
+                lines.append(f"Not landed: {self._listed(self._not_landed())}")
+            lines.append("")
+        lines.append(f"Log: `{self.log_path}`")
         if pr is not None:
             lines.append(f"Pull request (left open): {pr.url}")
         elif pushed:
@@ -392,7 +439,14 @@ class _Run:
 f"Commits so far could not be pushed; they are kept on branch "
                 f"`unpushed/{self.branch}` in dstack's private clone."
             )
-        lines += ["", "Re-add `ready-for-agent` to retry."]
+        if self.task.is_spec:
+            retry = (
+                f"Re-add `ready-for-agent` to the spec to continue on `{self.branch}`: "
+                "the tickets that landed are kept and only the others are redone."
+            )
+        else:
+            retry = "Re-add `ready-for-agent` to retry."
+        lines += ["", retry]
         outcome = self._outcome("failed", reason)
         for issue in self.issues:
             try:
@@ -461,17 +515,34 @@ f"Commits so far could not be pushed; they are kept on branch "
         else:
             text = f"{heading} #{issue.number}: {issue.title}"
         text += f"\n\n{issue.body.strip() or '(no description)'}"
-        allowed = {name.lower() for name in self.p.config.allowlist}
-        comments = [
-            (author, body)
-            for author, body in self.p.github.issue_comments(self.repo, issue.number)
-            if author.lower() in allowed
-        ]
+        comments = self._allowed_comments(issue)
         if comments:
             text += f"\n\n### Discussion on #{issue.number}\n"
             for author, body in comments:
                 text += f"\n**{author}:**\n{body.strip()}\n"
         return text
+
+    def _allowed_comments(self, issue: Issue) -> list[tuple[str, str]]:
+        """The issue's comments by allowlisted authors, read once per run."""
+        if issue.number not in self._comments:
+            allowed = {name.lower() for name in self.p.config.allowlist}
+            self._comments[issue.number] = [
+                (author, body)
+                for author, body in self.p.github.issue_comments(self.repo, issue.number)
+                if author.lower() in allowed
+            ]
+        return self._comments[issue.number]
+
+    def _branch_note(self) -> str:
+        """Where the spec session starts: a fresh branch, or an earlier run's."""
+        if not self.reused:
+            return f"The integration branch is `{self.branch}`, created from `{self.base}`; your working directory is a git worktree on it, in dstack's private clone."
+        note = f"The integration branch `{self.branch}` already exists from an earlier run of this spec; your working directory is a git worktree on it as that run pushed it, in dstack's private clone."
+        if self.kept is None:
+            return note + " Before you start, check its history to see which tickets are already merged into it; keep those, report them as merged, and build only the unfinished ones."
+        kept = ", ".join(f"#{n}" for n in sorted(self.kept)) or "none"
+        todo = ", ".join(f"#{n}" for n in self._not_landed()) or "none"
+        return note + f" Tickets already merged into it: {kept}. Keep them, do not redo them, and report them as merged. Build only the unfinished tickets: {todo}."
 
     def _what(self) -> str:
         """What the change implements, for the review and fix prompts."""
@@ -490,7 +561,7 @@ f"Commits so far could not be pushed; they are kept on branch "
 
 You are running unattended; nobody can answer questions during this session.
 
-- The integration branch is `{self.branch}`, created from `{self.base}`; your working directory is a git worktree on it, in dstack's private clone. Merge every ticket into it. Do not push, do not open a pull request, and do not change any issue's labels: dstack does all of that.
+- {self._branch_note()} Merge every ticket into it. Do not push, do not open a pull request, and do not change any issue's labels: dstack does all of that.
 - Decide open questions yourself, as a reasonable engineer on this project would, and list each decision you made on your own in `decisions`, one sentence each.
 - Only if it is truly unclear what the spec asks for, change nothing and finish with status `needs_info`, putting your questions in `questions`.
 - If you cannot finish, finish with status `failed` and explain why in `summary`.

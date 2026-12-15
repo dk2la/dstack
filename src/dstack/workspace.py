@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 ISSUE_BRANCH_PREFIX = "issue-"
 SPEC_BRANCH_PREFIX = "spec/"
@@ -19,6 +20,11 @@ UNPUSHED_PREFIX = "unpushed/"
 
 class WorkspaceError(Exception):
     """A git operation failed."""
+
+
+class SpecBranch(NamedTuple):
+    worktree: Path
+    reused: bool  # True when an earlier run's spec branch was on the remote
 
 
 def branch_name(number: int, title: str, prefix: str = ISSUE_BRANCH_PREFIX) -> str:
@@ -70,21 +76,25 @@ class Workspace:
         A retried issue starts over too: an earlier attempt's branch on the
         remote is ignored here and replaced when this run pushes.
         """
-        clone = self.ensure_clone(repo)
+        return self._worktree(repo, self.ensure_clone(repo), branch, base)
+
+    def _worktree(self, repo: str, clone: Path, branch: str, start: str) -> Path:
         path = self.home / "worktrees" / f"{repo.replace('/', '--')}--{branch.replace('/', '--')}"
         self._discard(clone, path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{base}")
+        _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{start}")
         return path
 
-    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path:
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> SpecBranch:
         """A worktree on the spec branch, where the spec's main session runs.
 
-        For now the branch always starts fresh from the remote `base`, like an
-        issue branch. This is the seam where a rerun will reuse the remote spec
-        branch instead, keeping the tickets already merged into it.
+        A rerun continues where the last run stopped: when the spec branch is on
+        the remote, the worktree starts from it, keeping the tickets already
+        merged into it. Otherwise the branch starts fresh from the remote `base`.
         """
-        return self.create_worktree(repo, branch, base)
+        clone = self.ensure_clone(repo)
+        reused = _has_ref(clone, f"refs/remotes/origin/{branch}")
+        return SpecBranch(self._worktree(repo, clone, branch, branch if reused else base), reused)
 
     def commits_ahead(self, worktree: Path, base: str) -> int:
         return int(_git(worktree, "rev-list", "--count", f"origin/{base}..HEAD"))
@@ -94,8 +104,11 @@ class Workspace:
             raise WorkspaceError(
                 f"refusing to push {branch}: dstack only pushes issue and spec branches"
             )
-        # Forced, because a retry replaces the earlier attempt's branch.
-        _git(worktree, "push", "--force", "origin", f"HEAD:refs/heads/{branch}")
+        # An issue branch is forced, because a retry replaces the earlier attempt's
+        # branch. A spec branch never is: a rerun builds on it, and a push that
+        # would drop tickets already merged into it must fail instead.
+        force = [] if branch.startswith(SPEC_BRANCH_PREFIX) else ["--force"]
+        _git(worktree, "push", *force, "origin", f"HEAD:refs/heads/{branch}")
 
     def remove_worktree(
         self, repo: str, worktree: Path, branch: str, keep_branch: bool = False
@@ -124,6 +137,13 @@ class Workspace:
         )  # fmt: skip
         shutil.rmtree(worktree, ignore_errors=True)
         subprocess.run(["git", "worktree", "prune"], cwd=clone, capture_output=True)
+
+
+def _has_ref(cwd: Path, ref: str) -> bool:
+    done = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", ref], cwd=cwd, capture_output=True
+    )
+    return done.returncode == 0
 
 
 def _git(cwd: Path, *args: str) -> str:
