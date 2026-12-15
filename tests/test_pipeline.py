@@ -22,15 +22,18 @@ BRANCH = "issue-7-add-csv-export"
 
 
 class World:
-    def __init__(self, tmp_path: Path, review: str = "inside") -> None:
+    def __init__(self, tmp_path: Path, review: str = "inside", **models: str) -> None:
         self.issue = make_issue()
         self.github = FakeGitHub(self.issue)
         self.workspace = FakeWorkspace(tmp_path / "worktrees")
         self.clock = FakeClock()
         self.agent = FakeAgent(self.clock)
         self.runs = tmp_path / "runs"
+        config = Config(review=review)
+        for role, model in models.items():  # e.g. review_model="claude-sonnet-5"
+            setattr(config, role, model)
         self.pipeline = Pipeline(
-            Config(review=review), self.github, self.workspace, self.agent, self.runs, clock=self.clock
+            config, self.github, self.workspace, self.agent, self.runs, clock=self.clock
         )
 
     def run(self):
@@ -261,23 +264,50 @@ def test_a_failed_run_with_no_commits_pushes_nothing(world: World):
     assert world.workspace.pushed == []
 
 
-def test_a_timed_out_run_says_how_long_it_was_allowed(world: World):
-    world.agent.implement = AgentRun(ok=False, error="killed", timed_out=True)
+def test_a_session_that_takes_all_day_is_never_stopped_for_it(separate: World):
+    separate.agent.minutes_per_session = 24 * 60
+    separate.agent.review = findings(blocking=["bug"])
 
-    outcome = world.run()
+    outcome = separate.run()
 
-    assert outcome.status == "failed"
-    assert "90 minutes" in world.github.comments[7][-1]
+    assert outcome.status == "done"
+    assert separate.agent.phases() == ["implement", "review", "fix"]
+    assert separate.github.pr(BRANCH).state == "merged"
 
 
-def test_the_time_limit_covers_the_whole_run_not_each_session(separate: World):
-    separate.agent.minutes_per_session = 60
+def test_each_session_runs_on_the_model_of_its_role(tmp_path: Path):
+    world = World(
+        tmp_path,
+        review="separate",
+        model="claude-fable-5",
+        review_model="claude-sonnet-5",
+        fix_model="claude-haiku-5",
+    )
+    world.agent.review = findings(minor=["Rename helper"])
+
+    world.run()
+
+    assert world.agent.models() == [
+        ("implement", "claude-fable-5"),
+        ("review", "claude-sonnet-5"),
+        ("fix", "claude-haiku-5"),
+    ]
+
+
+def test_by_default_every_session_runs_on_opus(separate: World):
     separate.agent.review = findings(blocking=["bug"])
 
     separate.run()
 
-    limits = [session.timeout_seconds for session in separate.agent.sessions]
-    assert limits == [90 * 60, 30 * 60, 0]
+    assert {model for _, model in separate.agent.models()} == {"claude-opus-5-5"}
+
+
+def test_waiting_for_ci_gives_up_after_30_minutes(world: World):
+    world.agent.minutes_per_session = 300
+
+    world.run()
+
+    assert world.github.ci_limits == [30 * 60]
 
 
 def test_an_agent_that_reports_failure_fails_the_run(world: World):
@@ -371,6 +401,8 @@ def test_ci_that_never_finishes_keeps_the_pr_open(world: World):
 
     assert outcome.status == "failed"
     assert world.github.pr(BRANCH).state == "open"
+    assert world.github.labels(7) == ("agent-failed",)
+    assert "CI did not finish within 30 minutes" in world.github.comments[7][-1]
 
 
 def test_a_retry_reuses_the_open_pr(world: World):

@@ -52,6 +52,7 @@ class FakeGitHub:
         self.stranger_comments: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
         self.parents: dict[tuple[str, int], int] = {}  # a sub-issue's parent, by repo and number
+        self.ci_limits: list[float] = []
         for issue in issues:
             self.add("dk2la/demo", issue)
 
@@ -153,6 +154,7 @@ class FakeGitHub:
 
     def wait_for_ci(self, repo: str, number: int, timeout_seconds: float) -> CiResult:
         self._check("wait_for_ci")
+        self.ci_limits.append(timeout_seconds)
         return self.ci
 
 
@@ -243,7 +245,7 @@ class FakeAgent:
         self.stopped = False
 
     def run(
-        self, prompt: str, cwd: Path, schema: dict[str, Any], timeout_seconds: float, log_path: Path
+        self, prompt: str, cwd: Path, schema: dict[str, Any], model: str, log_path: Path
     ) -> AgentRun:
         properties = schema["properties"]
         if "status" in properties:
@@ -252,7 +254,7 @@ class FakeAgent:
             phase, answer = "review", self.review
         else:
             phase, answer = "fix", self.fix
-        self.sessions.append(Session(phase, prompt, cwd, timeout_seconds, log_path, schema))
+        self.sessions.append(Session(phase, prompt, cwd, model, log_path, schema))
         if self.clock:
             self.clock.now += self.minutes_per_session * 60
         return answer
@@ -263,6 +265,9 @@ class FakeAgent:
     def phases(self) -> list[str]:
         return [session.phase for session in self.sessions]
 
+    def models(self) -> list[tuple[str, str]]:
+        return [(session.phase, session.model) for session in self.sessions]
+
     def session(self, phase: str) -> Session:
         return next(session for session in self.sessions if session.phase == phase)
 
@@ -272,7 +277,7 @@ class Session:
     phase: str
     prompt: str
     cwd: Path
-    timeout_seconds: float
+    model: str
     log_path: Path
     schema: dict[str, Any]
 

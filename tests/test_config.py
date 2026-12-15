@@ -14,12 +14,15 @@ def test_missing_file_gives_plan_defaults(tmp_path: Path):
         repos=[],
         allowlist=["dk2la"],
         poll_interval_seconds=60,
-        run_timeout_minutes=90,
         integration_branch="develop",
         release_branch="master",
         implement_skill="mattpocock-skills:implement",
         review_skill="mattpocock-skills:code-review",
         review="inside",
+        model="claude-opus-5-5",
+        implement_model="claude-opus-5-5",
+        review_model="claude-opus-5-5",
+        fix_model="claude-opus-5-5",
     )
 
 
@@ -35,7 +38,29 @@ def test_file_values_override_defaults(tmp_path: Path):
 
     assert config.allowlist == ["alice", "bob"]
     assert config.poll_interval_seconds == 5
-    assert config.run_timeout_minutes == 90
+    assert config.integration_branch == "develop"
+
+
+def test_each_role_can_run_on_its_own_model(tmp_path: Path):
+    path = tmp_path / "dstack.toml"
+    path.write_text(
+        'model = "claude-fable-5"\nimplement_model = "claude-sonnet-5"\n'
+        'review_model = "claude-opus-5-5"\nfix_model = "claude-haiku-5"\n'
+    )
+
+    config = load_config(path)
+
+    assert (config.model, config.implement_model, config.review_model, config.fix_model) == (
+        "claude-fable-5", "claude-sonnet-5", "claude-opus-5-5", "claude-haiku-5"
+    )
+
+
+def test_a_config_that_still_sets_the_run_time_limit_names_it_as_unknown(tmp_path: Path):
+    path = tmp_path / "dstack.toml"
+    path.write_text("run_timeout_minutes = 90\n")
+
+    with pytest.raises(ConfigError, match="unknown setting.*run_timeout_minutes"):
+        load_config(path)
 
 
 def test_add_repo_registers_it_and_keeps_comments(tmp_path: Path):
