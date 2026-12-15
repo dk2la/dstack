@@ -158,6 +158,7 @@
   .card .title { display: block; font-weight: 600; text-decoration: none; }
   .card a.title:hover, .card a.title:focus-visible { text-decoration: underline; }
   .card .note { margin-top: 3px; font-size: 13px; color: var(--status-needs-you); }
+  .card .tickets { margin-top: 3px; font-size: 13px; color: var(--muted); }
   .card .pr { display: inline-block; margin-top: 3px; font-size: 13px; color: var(--muted); }
   .card .progress { margin-top: 3px; font-size: 13px; color: var(--status-working); }
   .card .progress .stage { font-weight: 600; }
@@ -179,7 +180,9 @@
   }
   .card .open-run:hover, .card .open-run:focus-visible { color: var(--text); }
   #run {
-    width: min(986px, 96vw); /* the three stages side by side, and the padding around them */
+    /* the three stages side by side, and the padding around them; a stage with
+       sub-agents side by side is wider, and the diagram scrolls */
+    width: min(986px, 96vw);
     max-height: 92vh;
     padding: 0;
     border: 1px solid var(--border);
@@ -458,6 +461,12 @@
     item.appendChild(element("span", "repo", card.repo + (isPr ? " PR #" : " #") + card.number));
     item.appendChild(link("title", card.title, card.url));
     if (card.note) item.appendChild(element("div", "note", card.note));
+    // A spec is one card for all its tickets: how many it has, and how many have landed.
+    if (typeof card.tickets === "number") {
+      item.appendChild(element("div", "tickets", typeof card.merged === "number"
+        ? card.merged + " of " + card.tickets + " tickets merged"
+        : card.tickets + (card.tickets === 1 ? " ticket" : " tickets")));
+    }
     // A card being worked says how far its run has got and for how long it has run.
     if (column === "working" && (card.stage || card.started_at)) {
       var progress = item.appendChild(element("div", "progress"));
@@ -604,6 +613,8 @@
   var RUN_POLL_MS = 2000; // how often a live run's diagram is asked for again
   var STAGE_W = 300, STAGE_GAP = 24, STAGE_HEAD = 58;
   var NODE_H = 40, NODE_GAP = 12, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
+  // Side by side, a node is at least this wide; nodes of one row are this far apart.
+  var NODE_MIN_W = 120, LANE_MIN_W = 175, LANE_GAP = 10;
   var DOING_H = 18; // what the active node grows by, for its "doing now" line
   var OUTCOMES = {
     done: ["done", "Done"],
@@ -659,25 +670,87 @@
   }
 
   // Where every node of a stage goes: one row each, in the order the work was
-  // triggered, indented one step under the node that triggered it.
-  function placeStage(stage, nodes, arrows) {
-    var children = {}, byId = {}, seen = {}, placed = [];
+  // triggered, indented one step under the node that triggered it. Sub-agents of one
+  // group (started together, at work at the same time) share a row, side by side,
+  // each with what it triggered in its own lane underneath. `heightOf(node)` is how
+  // tall a node's box is. Gives the boxes, with x from the stage's left edge, and the
+  // width and height the stage needs.
+  function placeStage(stage, nodes, arrows, heightOf) {
+    var children = {}, byId = {}, seen = {}, boxes = [];
     nodes.forEach(function (node) { byId[node.id] = node; });
     arrows.forEach(function (arrow) {
       if (byId[arrow.from] && byId[arrow.to]) {
         (children[arrow.from] = children[arrow.from] || []).push(arrow.to);
       }
     });
-    function place(id, depth) {
-      if (seen[id]) return;
-      seen[id] = true;
-      placed.push({ node: byId[id], depth: depth });
-      (children[id] || []).forEach(function (child) { place(child, depth + 1); });
+    // Each node in one place only, even if the arrows say otherwise.
+    function claim(ids) {
+      return ids.filter(function (id) {
+        if (seen[id]) return false;
+        seen[id] = true;
+        return true;
+      });
     }
-    if (byId[stage.root]) place(stage.root, 0);
-    // A node nothing points at still gets its row.
-    nodes.forEach(function (node) { place(node.id, 1); });
-    return placed;
+    // Siblings in rows: a group's members, in a row of their own.
+    function rows(ids) {
+      var out = [];
+      ids.forEach(function (id) {
+        var group = byId[id].group, last = out[out.length - 1];
+        if (group && last && byId[last[0]].group === group) last.push(id);
+        else out.push([id]);
+      });
+      return out;
+    }
+    // A tree of what each node triggered, every node claimed once, in order.
+    function tree(id) {
+      return { id: id, rows: rows(claim(children[id] || [])).map(function (row) {
+        return row.map(tree);
+      }) };
+    }
+    var top = byId[stage.root] ? claim([stage.root]).map(tree) : [];
+    // A node nothing points at still gets its row, one step under the stage's root.
+    nodes.forEach(function (node) {
+      if (seen[node.id]) return;
+      var item = tree(claim([node.id])[0]);
+      if (top.length) top[0].rows.push([item]);
+      else top.push(item);
+    });
+
+    function step(depth) { return depth < MAX_INDENTS ? INDENT : 0; }
+    // How wide a node and all it triggered must be.
+    function need(item, depth) {
+      return Math.max(NODE_MIN_W, step(depth) + needRows(item.rows, depth + 1));
+    }
+    function needRows(list, depth) {
+      return list.reduce(function (widest, row) {
+        var lane = row.length > 1 ? LANE_MIN_W : 0;
+        var each = Math.max.apply(null, row.map(function (item) { return Math.max(lane, need(item, depth)); }));
+        return Math.max(widest, row.length * each + (row.length - 1) * LANE_GAP);
+      }, 0);
+    }
+    function place(item, x, width, y, depth, lane) {
+      var node = byId[item.id], height = heightOf(node);
+      boxes.push({ node: node, x: x, y: y, width: width, height: height, lane: lane });
+      return placeRows(item.rows, x + step(depth), width - step(depth), y + height + NODE_GAP, depth + 1);
+    }
+    function placeRows(list, x, width, y, depth) {
+      list.forEach(function (row) {
+        if (row.length === 1) {
+          y = place(row[0], x, width, y, depth, false);
+          return;
+        }
+        var each = (width - (row.length - 1) * LANE_GAP) / row.length, bottom = y;
+        row.forEach(function (item, index) {
+          bottom = Math.max(bottom, place(item, x + index * (each + LANE_GAP), each, y, depth, true));
+        });
+        y = bottom;
+      });
+      return y;
+    }
+    var list = top.map(function (item) { return [item]; });
+    var width = Math.max(STAGE_W, 2 * PAD + needRows(list, 0));
+    var height = placeRows(list, PAD, width - 2 * PAD, STAGE_HEAD, 0);
+    return { boxes: boxes, width: width, height: height };
   }
 
   // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
@@ -689,21 +762,23 @@
 
   function drawDiagram(run, onOpen) {
     var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
-    var columns = stages.map(function (stage) {
-      var own = nodes.filter(function (node) { return node.stage === stage.name; });
-      return placeStage(stage, own, arrows);
-    });
     // Only a live run has a node at work.
     var active = run.live && run.active ? run.active : null;
     var doing = active && typeof active.command === "string" ? active.command : "";
     function heightOf(node) {
       return NODE_H + (active && active.node === node.id && doing ? DOING_H : 0);
     }
-    var tallest = Math.max.apply(null, [NODE_H + NODE_GAP].concat(columns.map(function (column) {
-      return column.reduce(function (sum, entry) { return sum + heightOf(entry.node) + NODE_GAP; }, 0);
-    })));
-    var width = stages.length * STAGE_W + Math.max(0, stages.length - 1) * STAGE_GAP;
-    var height = STAGE_HEAD + tallest + PAD;
+    var columns = stages.map(function (stage) {
+      var own = nodes.filter(function (node) { return node.stage === stage.name; });
+      return placeStage(stage, own, arrows, heightOf);
+    });
+    var lefts = [], width = 0;
+    columns.forEach(function (column, index) {
+      lefts.push(width + (index ? STAGE_GAP : 0));
+      width = lefts[index] + column.width;
+    });
+    var height = PAD + Math.max.apply(null, [STAGE_HEAD + NODE_H + NODE_GAP].concat(
+      columns.map(function (column) { return column.height; })));
     var drawing = svg("svg", {
       id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
       role: "group", "aria-label": "Flow diagram of the run"
@@ -720,12 +795,12 @@
     var at = {}; // node id -> where it was drawn
     var boxes = []; // drawn last, over the arrows
     stages.forEach(function (stage, index) {
-      var left = index * (STAGE_W + STAGE_GAP);
+      var left = lefts[index];
       var column = svg("g", { "class": "stage s-" + stage.status });
       column.appendChild(svg("rect", {
-        "class": "stage-box", x: left + 0.5, y: 0.5, width: STAGE_W - 1, height: height - 1, rx: 8
+        "class": "stage-box", x: left + 0.5, y: 0.5, width: columns[index].width - 1, height: height - 1, rx: 8
       }));
-      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.name));
+      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.title || stage.name));
       var status = STAGE_STATUS[stage.status] || stage.status;
       if (typeof stage.duration_ms === "number") {
         status += " · " + duration(Math.round(stage.duration_ms / 1000));
@@ -733,18 +808,17 @@
       column.appendChild(svg("text", { "class": "stage-status", x: left + PAD, y: 42 }, status));
       drawing.appendChild(column);
 
-      var y = STAGE_HEAD;
-      columns[index].forEach(function (entry) {
+      columns[index].boxes.forEach(function (entry) {
         var node = entry.node;
-        var x = left + PAD + Math.min(entry.depth, MAX_INDENTS) * INDENT;
-        var boxWidth = left + STAGE_W - PAD - x;
-        var boxHeight = heightOf(node);
+        var x = left + entry.x, y = entry.y;
+        var boxWidth = entry.width;
+        var boxHeight = entry.height;
         var kind = KINDS[node.kind] || node.kind;
         var isActive = active && active.node === node.id;
         // A skill counts as done once it is loaded, though the work under it goes on.
         var shown = isActive ? "at work" : STAGE_STATUS[node.status] || node.status;
         var said = caption(node, true) + (isActive && doing ? ", doing now: " + doing : "");
-        at[node.id] = { x: x, y: y, height: boxHeight };
+        at[node.id] = { x: x, y: y, height: boxHeight, lane: entry.lane };
         var group = svg("g", {
           "class": "node " + node.kind + " s-" + node.status + (isActive ? " active" : ""),
           "data-node": node.id,
@@ -770,20 +844,25 @@
             clip(doing, boxWidth - 36, 6.7)));
         }
         boxes.push(group);
-        y += boxHeight + NODE_GAP;
       });
     });
 
-    // An arrow means "this triggered that": down from the caller, into the node it created.
+    // An arrow means "this triggered that": down from the caller, into the node it
+    // created. Into a node of a side-by-side row it comes from above, so the row's
+    // arrows share one line over the row instead of crossing the nodes beside it.
     arrows.forEach(function (arrow) {
       var from = at[arrow.from], to = at[arrow.to];
       if (!from || !to) return;
-      var down = Math.min(from.x + 10, to.x - 8);
-      var middle = to.y + NODE_H / 2;
-      drawing.appendChild(svg("path", {
-        "class": "arrow", "marker-end": "url(#arrowhead)",
-        d: "M" + down + " " + (from.y + from.height) + " V" + middle + " H" + (to.x - 1)
-      }));
+      var path;
+      if (to.lane) {
+        var down = from.x + 10, over = to.y - NODE_GAP / 2;
+        path = "M" + down + " " + (from.y + from.height) + " V" + over +
+          " H" + Math.max(down, to.x + 14) + " V" + (to.y - 1);
+      } else {
+        var left = Math.min(from.x + 10, to.x - 8);
+        path = "M" + left + " " + (from.y + from.height) + " V" + (to.y + NODE_H / 2) + " H" + (to.x - 1);
+      }
+      drawing.appendChild(svg("path", { "class": "arrow", "marker-end": "url(#arrowhead)", d: path }));
     });
     boxes.forEach(function (box) { drawing.appendChild(box); });
     return drawing;

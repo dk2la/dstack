@@ -9,20 +9,31 @@ allowlist = ["dk2la"]
 # Seconds between polls of each repo's queue.
 poll_interval_seconds = 60
 
-# A run that takes longer than this is stopped and marked agent-failed.
-run_timeout_minutes = 90
-
 # Agents branch from, and merge into, this branch.
 integration_branch = "develop"
 
 # The watcher never pushes or merges here; only you do.
 release_branch = "master"
 
-# Skills the headless Claude sessions are started with.
+# Skills the headless Claude sessions are started with. A single issue is built
+# with `implement_skill`; a spec (an issue with sub-issues) by one main session with
+# `implement_spec_skill`, whose subagents build the tickets in parallel. Either way
+# the implementing session reviews its own change inside; after the pull request is
+# opened, a fresh session reviews it with `review_skill`, and one more fixes only the
+# critical findings.
 implement_skill = "mattpocock-skills:implement"
+implement_spec_skill = "mattpocock-skills:implement-spec"
 review_skill = "mattpocock-skills:code-review"
 
-# Where the review happens. "inside": one session per issue, which reviews its own
-# change, fixes what it finds and reports what is left. "separate": a fresh session
-# reviews the change with `review_skill`, and another fixes what it found.
-review = "inside"
+# The Claude model each kind of session runs on, shared by all repos. Agent sessions
+# have no time limit; only waiting for CI gives up, after 30 minutes.
+# The main session, which implements a single issue or drives a spec.
+model = "claude-opus-5-5"
+# The subagents that build a spec's tickets and merge them into the spec branch.
+implement_model = "claude-opus-5-5"
+# The pull request review, and the review subagents inside implementation (a single
+# issue's reviewer, a spec's code review subagents).
+review_model = "claude-opus-5-5"
+# The fix of critical pull request findings, and the subagent that fixes the findings
+# of the review inside implementation.
+fix_model = "claude-opus-5-5"

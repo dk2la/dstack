@@ -11,10 +11,11 @@ from typing import Any
 
 import pytest
 
-from dstack.board import Board
+from dstack.board import COLUMNS, Board
 from dstack.config import Config
 from dstack.github import Issue
 from dstack.pipeline import Outcome
+from dstack.tasks import Task
 from dstack.ui import UiServer
 from dstack.watcher import Watcher
 from dstack.workspace import branch_name
@@ -22,15 +23,19 @@ from dstack.workspace import branch_name
 from .fakes import FakeAgent, FakeGitHub, FakeNotifier, FakePr, FakeWorkspace, make_issue
 
 DEMO, OTHER = "dk2la/demo", "dk2la/other"
+RECORDED = Path(__file__).parent / "fixtures" / "logs"
 
 
 class Page:
     """A served board whose GitHub data and clock the test controls."""
 
-    def __init__(self) -> None:
+    def __init__(self, folder: Path) -> None:
         self.github = FakeGitHub()
         self.time = datetime(2026, 12, 12, 10, 0, 0, tzinfo=UTC)
-        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, now=lambda: self.time)
+        self.runs = folder / "runs"
+        self.board = Board(
+            Config(repos=[DEMO, OTHER]), self.github, self.runs, now=lambda: self.time
+        )
         self.server = UiServer(self.board, port=0)
         self.server.start()
 
@@ -67,9 +72,25 @@ class Page:
         return pr
 
 
+    def spec(self, repo: str, label: str, spec: int, *tickets: int) -> None:
+        """A spec and its tickets, all carrying the label, as a spec run leaves them."""
+        for number in (spec, *tickets):
+            self.github.add(repo, make_issue(number, labels=(label,)))
+        self.github.link(repo, spec, *tickets)
+
+    def log(self, repo: str, issue: int, recording: str, lines: int | None = None) -> Path:
+        """A recorded log, or its first `lines` lines, where the pipeline would write it."""
+        folder = self.runs / repo.replace("/", "--")
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"issue-{issue}-20261212-100000.log"
+        recorded = (RECORDED / f"{recording}.log").read_bytes().splitlines(keepends=True)
+        path.write_bytes(b"".join(recorded[:lines]))
+        return path
+
+
 @pytest.fixture
-def page() -> Iterator[Page]:
-    page = Page()
+def page(tmp_path: Path) -> Iterator[Page]:
+    page = Page(tmp_path)
     yield page
     page.server.close()
 
@@ -149,6 +170,25 @@ def test_a_queued_issue_from_a_stranger_says_so(page: Page):
 
     assert card["author"] == "stranger"
     assert card["note"] == "skipped: stranger is not on the allowlist"
+
+
+def test_a_spec_is_queued_without_cards_for_its_tickets(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(2))
+    page.github.add(DEMO, make_issue(3, labels=()))
+    page.github.link(DEMO, 1, 2, 3)
+
+    assert cards(page.column("queued")) == [(DEMO, 1)]
+
+
+def test_a_spec_with_a_stranger_on_a_ticket_names_the_ticket_and_author(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(2, labels=(), author="stranger"))
+    page.github.link(DEMO, 1, 2)
+
+    [card] = page.column("queued")
+
+    assert card["note"] == "skipped: stranger (ticket #2) is not on the allowlist"
 
 
 def test_working_shows_every_open_in_progress_issue(page: Page):
@@ -267,12 +307,12 @@ def test_a_watcher_pass_refreshes_the_board_through_its_hook(page: Page, tmp_pat
     page.github.add(OTHER, make_issue(3, author="stranger"))
     released = threading.Event()
 
-    def run_issue(repo: str, issue: Issue) -> Outcome:
+    def run_task(repo: str, task: Task) -> Outcome:
         released.wait(timeout=10)
-        return Outcome(repo, issue, "done", "ok", tmp_path / "log")
+        return Outcome(repo, task.issue, "done", "ok", tmp_path / "log")
 
     watcher = Watcher(
-        config, page.github, FakeWorkspace(tmp_path), FakeAgent(), run_issue, FakeNotifier(),
+        config, page.github, FakeWorkspace(tmp_path), FakeAgent(), run_task, FakeNotifier(),
         on_pass_end=page.board.refresh,
     )  # fmt: skip
 
@@ -468,3 +508,99 @@ def test_an_unreachable_repo_keeps_its_needs_you_and_done_cards(page: Page):
     assert reachable(board)[DEMO] is False
     assert cards(board["columns"]["needs_you"]) == [(DEMO, release.number), (DEMO, 1)]
     assert cards(board["columns"]["done"]) == [(DEMO, 2)]
+
+
+def spec_cards(column: list[dict[str, Any]]) -> list[tuple[int, int | None, int | None]]:
+    return [(card["number"], card["tickets"], card["merged"]) for card in column]
+
+
+@pytest.mark.parametrize(
+    "label", ["ready-for-agent", "agent-in-progress", "needs-info", "agent-done"]
+)
+def test_a_spec_is_one_card_with_its_ticket_count_in_every_column(page: Page, label: str):
+    page.spec(DEMO, label, 6, 7, 8, 9, 10)
+    page.github.add(DEMO, make_issue(11, labels=(label,)))
+    column = {"ready-for-agent": "queued", "agent-in-progress": "working",
+              "needs-info": "needs_you", "agent-done": "done"}[label]  # fmt: skip
+
+    board = page.refreshed()
+
+    assert spec_cards(board["columns"][column]) == [(6, 4, None), (11, None, None)]
+    assert all(cards(board["columns"][name]) == [] for name in COLUMNS if name != column)
+
+
+def test_a_working_spec_shows_how_many_tickets_have_landed_as_they_land(page: Page):
+    page.spec(DEMO, "agent-in-progress", 6, 7, 8, 9, 10)
+    page.log(DEMO, 6, "spec-run", lines=600)
+    assert spec_cards(page.column("working")) == [(6, 4, 1)]
+
+    page.log(DEMO, 6, "spec-run", lines=700)
+    assert spec_cards(page.column("working")) == [(6, 4, 2)]
+
+    page.log(DEMO, 6, "spec-run")
+    assert spec_cards(page.column("working")) == [(6, 4, 4)]
+
+
+def test_the_sessions_last_report_of_what_is_merged_wins_over_the_merges_before_it(page: Page):
+    page.spec(DEMO, "agent-done", 6, 7, 8, 9, 10)
+    log = page.log(DEMO, 6, "spec-run")
+    # The session's final answer: #10 did not land after all.
+    final = log.read_text().replace('"number":10,"merged":true', '"number":10,"merged":false')
+    log.write_text(final)
+
+    assert spec_cards(page.column("done")) == [(6, 4, 3)]
+
+
+def test_merges_after_an_early_answer_still_count(page: Page):
+    page.spec(DEMO, "agent-in-progress", 6, 7, 8, 9, 10)
+    page.log(DEMO, 6, "spec-run-early-result")
+
+    assert spec_cards(page.column("working")) == [(6, 4, 4)]
+
+
+def test_a_log_with_no_merges_in_it_shows_none_landed(page: Page):
+    page.spec(DEMO, "agent-in-progress", 6, 7, 8)
+    page.log(DEMO, 6, "parallel-background")
+
+    assert spec_cards(page.column("working")) == [(6, 2, 0)]
+
+
+def test_a_failed_specs_pull_request_carries_its_progress(page: Page):
+    page.spec(DEMO, "agent-failed", 6, 7, 8, 9, 10)
+    page.log(DEMO, 6, "spec-run", lines=700)
+    head, created = "spec/6-more-text-helpers", "2026-02-01T00:00:00Z"
+    pr = page.open_pr(DEMO, head, "develop", "Spec (#6)", "", created)
+
+    board = page.refreshed()
+
+    [card] = board["columns"]["needs_you"]
+    assert (card["kind"], card["number"], card["tickets"], card["merged"]) == (
+        "pull_request", pr.number, 4, 2,
+    )  # fmt: skip
+    assert card["note"] == "left open by the failed run of #6"
+
+
+def test_a_failed_spec_without_a_pull_request_is_one_card_with_its_progress(page: Page):
+    page.spec(DEMO, "agent-failed", 6, 7, 8, 9, 10)
+    page.log(DEMO, 6, "spec-run", lines=700)
+    page.github.add(DEMO, make_issue(2, labels=("needs-info",)))
+    release = page.open_release(DEMO, 1, "2026-01-01T00:00:00Z")
+
+    board = page.refreshed()
+
+    assert kinds(board["columns"]["needs_you"]) == [
+        ("pull_request", DEMO, release.number), ("issue", DEMO, 6), ("issue", DEMO, 2),
+    ]  # fmt: skip
+    card = board["columns"]["needs_you"][1]
+    assert (card["tickets"], card["merged"], card["pr_url"]) == (4, 2, None)
+    assert card["note"] == "the run of #6 failed"
+    assert all(cards(board["columns"][name]) == [] for name in ("queued", "working", "done"))
+
+
+def test_a_single_issue_card_has_no_ticket_count(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
+    page.log(DEMO, 1, "implement-review")
+
+    [card] = page.column("working")
+
+    assert (card["tickets"], card["merged"]) == (None, None)

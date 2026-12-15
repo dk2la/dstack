@@ -8,6 +8,7 @@ from typing import Any
 
 from dstack.agent import AgentRun
 from dstack.github import LABELS, CiResult, GitHubError, Issue, PullRequest
+from dstack.workspace import SpecBranch
 
 
 def make_issue(number: int = 7, title: str = "Add CSV export", **fields: Any) -> Issue:
@@ -51,11 +52,18 @@ class FakeGitHub:
         self.down_repos: set[str] = set()
         self.stranger_comments: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
+        self.parents: dict[tuple[str, int], int] = {}  # a sub-issue's parent, by repo and number
+        self.ci_limits: list[float] = []
         for issue in issues:
             self.add("dk2la/demo", issue)
 
     def add(self, repo: str, issue: Issue) -> None:
         self.issues[(repo, issue.number)] = issue
+
+    def link(self, repo: str, parent: int, *children: int) -> None:
+        """Make `children` sub-issues of `parent`, in that order."""
+        for child in children:
+            self.parents[(repo, child)] = parent
 
     # -- helpers for assertions -------------------------------------------
     def labels(self, number: int, repo: str = "dk2la/demo") -> tuple[str, ...]:
@@ -80,6 +88,19 @@ class FakeGitHub:
     def get_issue(self, repo: str, number: int) -> Issue | None:
         self._check("get_issue", repo)
         return self.issues.get((repo, number))
+
+    def sub_issues(self, repo: str, number: int) -> list[Issue]:
+        self._check("sub_issues", repo)
+        return [
+            self.issues[(owner, child)]
+            for (owner, child), parent in self.parents.items()
+            if (owner, parent) == (repo, number) and self.issues[(owner, child)].state == "open"
+        ]
+
+    def parent(self, repo: str, number: int) -> Issue | None:
+        self._check("parent", repo)
+        found = self.parents.get((repo, number))
+        return None if found is None else self.issues.get((repo, found))
 
     def issue_comments(self, repo: str, number: int) -> list[tuple[str, str]]:
         self._check("issue_comments")
@@ -134,6 +155,7 @@ class FakeGitHub:
 
     def wait_for_ci(self, repo: str, number: int, timeout_seconds: float) -> CiResult:
         self._check("wait_for_ci")
+        self.ci_limits.append(timeout_seconds)
         return self.ci
 
 
@@ -148,6 +170,9 @@ class FakeWorkspace:
         self.fail_create = False
         self.fail_push = False
         self.kept_branches: list[str] = []
+        self.spec_branches: list[str] = []
+        self.remote_branches: set[str] = set()  # branches pushed to the remote
+        self.reused: list[str] = []  # spec branches a run continued from the remote
 
     def create_worktree(self, repo: str, branch: str, base: str) -> Path:
         if self.fail_create:
@@ -160,6 +185,13 @@ class FakeWorkspace:
         self.created.append((repo, branch, base))
         return path
 
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> SpecBranch:
+        self.spec_branches.append(branch)
+        reused = branch in self.remote_branches
+        if reused:
+            self.reused.append(branch)
+        return SpecBranch(self.create_worktree(repo, branch, base), reused)
+
     def commits_ahead(self, worktree: Path, base: str) -> int:
         return self.commits
 
@@ -169,6 +201,7 @@ class FakeWorkspace:
 
             raise WorkspaceError("network is unreachable")
         self.pushed.append(branch)
+        self.remote_branches.add(branch)
 
     def remove_worktree(
         self, repo: str, worktree: Path, branch: str, keep_branch: bool = False
@@ -182,40 +215,57 @@ class FakeWorkspace:
         self.active.clear()
 
 
-def done(
-    summary: str = "Implemented it.",
-    blocking: list[str] | None = None,
-    minor: list[str] | None = None,
-) -> AgentRun:
-    """A finished implement session; the findings are what its own review left."""
+def done(summary: str = "Implemented it.", decisions: list[str] | None = None) -> AgentRun:
+    """A finished implement session, which reviewed its own change inside."""
     return AgentRun(
         ok=True,
         output={
             "status": "done",
             "summary": summary,
             "questions": "",
-            "unresolved_blocking": blocking or [],
-            "unresolved_minor": minor or [],
+            "decisions": decisions or [],
         },
     )
 
 
-def findings(blocking: list[str] | None = None, minor: list[str] | None = None) -> AgentRun:
-    return AgentRun(ok=True, output={"blocking": blocking or [], "minor": minor or []})
-
-
-def fixed(blocking: list[str] | None = None, minor: list[str] | None = None) -> AgentRun:
+def spec_done(
+    *merged: int,
+    failed: tuple[int, ...] = (),
+    summary: str = "Built the spec.",
+    decisions: list[str] | None = None,
+    status: str = "done",
+) -> AgentRun:
+    """A spec session's final answer: which tickets it merged into the spec branch."""
+    tickets = [{"number": n, "merged": True} for n in merged]
+    tickets += [{"number": n, "merged": False, "note": "tests fail"} for n in failed]
     return AgentRun(
         ok=True,
-        output={"unresolved_blocking": blocking or [], "unresolved_minor": minor or []},
+        output={
+            "status": status,
+            "summary": summary,
+            "questions": "",
+            "decisions": decisions or [],
+            "tickets": tickets,
+        },
     )
 
 
+def findings(critical: list[str] | None = None, other: list[str] | None = None) -> AgentRun:
+    """The PR review's answer."""
+    return AgentRun(ok=True, output={"critical": critical or [], "other": other or []})
+
+
+def fixed(critical: list[str] | None = None) -> AgentRun:
+    """The fix session's answer: the critical findings it left."""
+    return AgentRun(ok=True, output={"unresolved_critical": critical or []})
+
+
 class FakeAgent:
-    """Answers each session by its phase: implement, review or fix."""
+    """Answers each session by its phase: implement, review (of the PR) or fix."""
 
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.implement: AgentRun = done()
+        self.spec: AgentRun = spec_done()
         self.review: AgentRun = findings()
         self.fix: AgentRun = fixed()
         self.sessions: list[Session] = []
@@ -224,16 +274,27 @@ class FakeAgent:
         self.stopped = False
 
     def run(
-        self, prompt: str, cwd: Path, schema: dict[str, Any], timeout_seconds: float, log_path: Path
+        self,
+        prompt: str,
+        cwd: Path,
+        schema: dict[str, Any],
+        model: str,
+        log_path: Path,
+        agents: dict[str, dict[str, str]] | None = None,
+        system_prompt: str = "",
     ) -> AgentRun:
         properties = schema["properties"]
-        if "status" in properties:
+        if "tickets" in properties:
+            phase, answer = "implement", self.spec
+        elif "status" in properties:
             phase, answer = "implement", self.implement
-        elif "blocking" in properties:
+        elif "critical" in properties:
             phase, answer = "review", self.review
         else:
             phase, answer = "fix", self.fix
-        self.sessions.append(Session(phase, prompt, cwd, timeout_seconds, log_path, schema))
+        self.sessions.append(
+            Session(phase, prompt, cwd, model, log_path, schema, agents or {}, system_prompt)
+        )
         if self.clock:
             self.clock.now += self.minutes_per_session * 60
         return answer
@@ -244,6 +305,9 @@ class FakeAgent:
     def phases(self) -> list[str]:
         return [session.phase for session in self.sessions]
 
+    def models(self) -> list[tuple[str, str]]:
+        return [(session.phase, session.model) for session in self.sessions]
+
     def session(self, phase: str) -> Session:
         return next(session for session in self.sessions if session.phase == phase)
 
@@ -253,9 +317,11 @@ class Session:
     phase: str
     prompt: str
     cwd: Path
-    timeout_seconds: float
+    model: str
     log_path: Path
     schema: dict[str, Any]
+    agents: dict[str, dict[str, str]] = field(default_factory=dict)
+    system_prompt: str = ""
 
 
 class FakeClock:
