@@ -19,7 +19,26 @@ import re
 from pathlib import Path
 from typing import Any
 
-_MERGE = re.compile(r"Merge #(\d+):")
+# How dstack's spec prompt has the session describe the sub-agents that build and merge
+# one ticket: "Ticket #7: ..." and "Merge #7: ...".
+TICKET_PREFIX, MERGE_PREFIX = "Ticket #", "Merge #"
+TICKET_DESCRIPTION = re.compile(rf"(?:{TICKET_PREFIX}|{MERGE_PREFIX})(\d+):")
+_MERGE = re.compile(rf"{MERGE_PREFIX}(\d+):")
+
+
+def reported_tickets(answer: Any) -> dict[int, tuple[bool, str]] | None:
+    """A spec session's `tickets[]` report: each ticket's number, whether it was merged
+    into the spec branch, and the note on it. None when the answer holds no report."""
+    tickets = answer.get("tickets") if isinstance(answer, dict) else None
+    if not isinstance(tickets, list):
+        return None
+    return {
+        ticket["number"]: (ticket.get("merged") is True, str(ticket.get("note") or ""))
+        for ticket in tickets
+        if isinstance(ticket, dict)
+        and isinstance(ticket.get("number"), int)
+        and not isinstance(ticket.get("number"), bool)
+    }
 
 
 class MergedTickets:
@@ -49,15 +68,9 @@ class MergedTickets:
             content = (event.get("message") or {}).get("content") or []
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("name") == "StructuredOutput":
-                    tickets = (block.get("input") or {}).get("tickets")
-                    if isinstance(tickets, list):
-                        self.merged = {
-                            ticket["number"]
-                            for ticket in tickets
-                            if isinstance(ticket, dict)
-                            and isinstance(ticket.get("number"), int)
-                            and ticket.get("merged") is True
-                        }
+                    tickets = reported_tickets(block.get("input"))
+                    if tickets is not None:
+                        self.merged = {n for n, (merged, _) in tickets.items() if merged}
 
 
 class SpecProgress:

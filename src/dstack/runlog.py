@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Literal, TypedDict
+
+from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
 # What the diagram calls each stage: the review is of the pull request, after implementation.
@@ -16,9 +17,6 @@ COMMAND_LIMIT = 160
 # The argument that says what a command did, the first one a call has: the shell
 # command, the file, the search pattern.
 SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path", "query", "url")
-# How a spec run names the sub-agents that build and merge one ticket: the description
-# dstack's prompt asks for starts "Ticket #7: " or "Merge #7: ".
-TICKET_DESCRIPTION = re.compile(r"(?:Ticket|Merge) #(\d+):")
 
 Diagram = dict[str, Any]
 Status = Literal["pending", "running", "done", "failed", "skipped"]
@@ -323,6 +321,10 @@ class _Run:
         if reported == "needs_info":
             return "needs-info"
         if isinstance(reported, str) and reported != "done":
+            return "failed"
+        # A spec done with a ticket that did not land fails, as in the pipeline.
+        tickets = reported_tickets(implement)
+        if tickets is not None and not all(merged for merged, _ in tickets.values()):
             return "failed"
         critical = review.get("critical") if isinstance(review, dict) else None
         if _any(critical):

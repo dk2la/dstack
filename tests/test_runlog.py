@@ -641,6 +641,17 @@ def test_a_sub_agent_started_once_one_of_its_siblings_finished_is_not_beside_the
     assert side_by_side(parse_log(log)) == [ids("implement", 1, 2), ids("implement", 3, 4)]
 
 
+def test_a_spec_answered_done_with_a_ticket_left_unmerged_failed():
+    """The pipeline fails a spec whose session says done while a ticket did not land."""
+    final = b'"number":10,"merged":true,"note":"summarize"'
+    log = recorded("spec-run")
+    assert final in log
+
+    diagram = parse_log(log.replace(final, b'"number":10,"merged":false,"note":"summarize"'))
+
+    assert diagram["outcome"] == "failed"
+
+
 def test_only_sub_agents_are_ever_side_by_side():
     diagram = parse_log(recorded("spec-run"))
 
