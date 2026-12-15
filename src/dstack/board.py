@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
@@ -41,7 +42,14 @@ class Group(IntEnum):
 Card = dict[str, Any]
 _Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
-_Spec = tuple[int, int | None]  # a spec's ticket count, and how many have landed if known
+
+
+@dataclass(frozen=True)
+class _Spec:
+    """A spec card's progress."""
+
+    tickets: int  # the spec's open tickets
+    merged: int | None  # how many of them its latest run has merged, when it has a log
 
 
 def _utc_now() -> datetime:
@@ -145,7 +153,7 @@ class Board:
             if self._runs_dir and run_id:
                 merged = self._progress.merged(self._runs_dir / run_id)
             numbers = {ticket.number for ticket in task.tickets}
-            return len(numbers), None if merged is None else len(merged & numbers)
+            return _Spec(len(numbers), None if merged is None else len(merged & numbers))
 
         def card(task: Task, live: bool = False, **shown: Any) -> _Placed:
             run = run_of(task.issue, live)
@@ -260,7 +268,6 @@ def _face(
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
     run_id, stage, started_at = run or (None, None, None)
-    tickets, merged = spec or (None, None)
     return {
         "repo": repo,
         "kind": kind,
@@ -277,6 +284,6 @@ def _face(
         "started_at": started_at,
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.
-        "tickets": tickets,
-        "merged": merged,
+        "tickets": spec.tickets if spec else None,
+        "merged": spec.merged if spec else None,
     }

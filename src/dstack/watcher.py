@@ -29,9 +29,14 @@ def blockers(body: str) -> list[int]:
     return found
 
 
+def _age(issue: Issue) -> tuple[str, int]:
+    """Where an issue stands in the order a queue is worked in."""
+    return issue.created_at, issue.number
+
+
 def oldest_first(issues: Iterable[Issue]) -> list[Issue]:
     """The order a queue is worked in."""
-    return sorted(issues, key=lambda issue: (issue.created_at, issue.number))
+    return sorted(issues, key=_age)
 
 
 def is_allowed(issue: Issue, allowlist: Iterable[str]) -> bool:
@@ -81,7 +86,7 @@ def eligible_tasks(
     """
     allowed = list(allowlist)
     picked: list[Task] = []
-    for task in sorted(tasks, key=lambda task: (task.issue.created_at, task.number)):
+    for task in sorted(tasks, key=lambda task: _age(task.issue)):
         if len(picked) >= limit:
             break
         issue = task.issue
