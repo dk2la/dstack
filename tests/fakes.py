@@ -184,37 +184,31 @@ class FakeWorkspace:
         self.active.clear()
 
 
-def done(
-    summary: str = "Implemented it.",
-    blocking: list[str] | None = None,
-    minor: list[str] | None = None,
-) -> AgentRun:
-    """A finished implement session; the findings are what its own review left."""
+def done(summary: str = "Implemented it.", decisions: list[str] | None = None) -> AgentRun:
+    """A finished implement session, which reviewed its own change inside."""
     return AgentRun(
         ok=True,
         output={
             "status": "done",
             "summary": summary,
             "questions": "",
-            "unresolved_blocking": blocking or [],
-            "unresolved_minor": minor or [],
+            "decisions": decisions or [],
         },
     )
 
 
-def findings(blocking: list[str] | None = None, minor: list[str] | None = None) -> AgentRun:
-    return AgentRun(ok=True, output={"blocking": blocking or [], "minor": minor or []})
+def findings(critical: list[str] | None = None, other: list[str] | None = None) -> AgentRun:
+    """The PR review's answer."""
+    return AgentRun(ok=True, output={"critical": critical or [], "other": other or []})
 
 
-def fixed(blocking: list[str] | None = None, minor: list[str] | None = None) -> AgentRun:
-    return AgentRun(
-        ok=True,
-        output={"unresolved_blocking": blocking or [], "unresolved_minor": minor or []},
-    )
+def fixed(critical: list[str] | None = None) -> AgentRun:
+    """The fix session's answer: the critical findings it left."""
+    return AgentRun(ok=True, output={"unresolved_critical": critical or []})
 
 
 class FakeAgent:
-    """Answers each session by its phase: implement, review or fix."""
+    """Answers each session by its phase: implement, review (of the PR) or fix."""
 
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.implement: AgentRun = done()
@@ -231,7 +225,7 @@ class FakeAgent:
         properties = schema["properties"]
         if "status" in properties:
             phase, answer = "implement", self.implement
-        elif "blocking" in properties:
+        elif "critical" in properties:
             phase, answer = "review", self.review
         else:
             phase, answer = "fix", self.fix

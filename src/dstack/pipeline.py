@@ -1,7 +1,9 @@
-"""One issue, start to finish: implement, review, fix, merge, report.
+"""One issue, start to finish: implement, open a PR, review it, fix, merge, report.
 
-Where the review happens is the `review` setting: inside the implementing session, or
-in a separate session followed by a fix session.
+The implementing session reviews its own change inside. Once the pull request is open,
+a fresh session that never saw the code being written reviews it and changes nothing;
+its findings are posted on the PR, and only critical ones get one fix session. No
+review follows the fix.
 """
 
 from __future__ import annotations
@@ -25,34 +27,25 @@ IMPLEMENT_SCHEMA: dict[str, Any] = {
         "status": {"type": "string", "enum": ["done", "needs_info", "failed"]},
         "summary": {"type": "string"},
         "questions": {"type": "string"},
+        # Open questions the session settled itself; they go into the PR description.
+        "decisions": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["status", "summary", "questions"],
+    "required": ["status", "summary", "questions", "decisions"],
 }
-# The implement session's result when it also reviews its own change (`review = "inside"`).
-IMPLEMENT_AND_REVIEW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        **IMPLEMENT_SCHEMA["properties"],
-        "unresolved_blocking": {"type": "array", "items": {"type": "string"}},
-        "unresolved_minor": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": [*IMPLEMENT_SCHEMA["required"], "unresolved_blocking", "unresolved_minor"],
-}
+# The PR review. Critical: a bug, broken tests, an unmet requirement, a security
+# problem or data loss. Only critical findings block the merge.
 REVIEW_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "blocking": {"type": "array", "items": {"type": "string"}},
-        "minor": {"type": "array", "items": {"type": "string"}},
+        "critical": {"type": "array", "items": {"type": "string"}},
+        "other": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["blocking", "minor"],
+    "required": ["critical", "other"],
 }
 FIX_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {
-        "unresolved_blocking": {"type": "array", "items": {"type": "string"}},
-        "unresolved_minor": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["unresolved_blocking", "unresolved_minor"],
+    "properties": {"unresolved_critical": {"type": "array", "items": {"type": "string"}}},
+    "required": ["unresolved_critical"],
 }
 
 # Agent sessions have no time limit; waiting for CI is the only wait that gives up.
@@ -178,13 +171,10 @@ class _Run:
     def work(self) -> Outcome:
         github, workspace, number = self.p.github, self.p.workspace, self.issue.number
         github.set_state(self.repo, number, IN_PROGRESS)
-        worktree = self.worktree = workspace.create_worktree(self.repo, self.branch, self.base)
+        self.worktree = workspace.create_worktree(self.repo, self.branch, self.base)
 
-        inside = self.p.config.review == "inside"
         implemented = self._session(
-            self._implement_prompt(),
-            IMPLEMENT_AND_REVIEW_SCHEMA if inside else IMPLEMENT_SCHEMA,
-            self.p.config.model,
+            self._implement_prompt(), IMPLEMENT_SCHEMA, self.p.config.model
         ).output
         status = implemented.get("status")
         if status == "needs_info":
@@ -199,66 +189,60 @@ class _Run:
         if status != "done":
             summary = implemented.get("summary") or "no explanation given"
             raise _Failed(f"the agent could not finish: {summary}")
-        if workspace.commits_ahead(worktree, self.base) == 0:
+
+        pr = self.open_pr(_pr_body(number, implemented))
+        self.review_and_fix(pr)
+        return self.merge(pr)
+
+    # The post-implementation stage: PR, PR review, critical-only fix, CI, merge.
+    # Each step is its own method so a spec run can drive the same steps.
+    def open_pr(self, body: str) -> PullRequest:
+        """Push the branch and open its pull request into the integration branch."""
+        github, workspace = self.p.github, self.p.workspace
+        assert self.worktree is not None
+        if workspace.commits_ahead(self.worktree, self.base) == 0:
             raise _Failed("the agent reported success but committed nothing")
+        workspace.push(self.worktree, self.branch)
+        self.pr = github.find_pr(self.repo, self.branch, self.base) or github.create_pr(
+            self.repo, self.branch, self.base, f"{self.issue.title} (#{self.issue.number})", body
+        )
+        return self.pr
 
-        if inside:
-            blocking = _strings(implemented.get("unresolved_blocking"))
-            minor = _strings(implemented.get("unresolved_minor"))
-        else:
-            review = self._session(
-                self._review_prompt(), REVIEW_SCHEMA, self.p.config.review_model
-            ).output
-            blocking, minor = _strings(review.get("blocking")), _strings(review.get("minor"))
-            if blocking or minor:
-                fix = self._session(
-                    self._fix_prompt(blocking, minor), FIX_SCHEMA, self.p.config.fix_model
-                ).output
-                blocking = _strings(fix.get("unresolved_blocking"))
-                minor = _strings(fix.get("unresolved_minor"))
-
-        workspace.push(worktree, self.branch)
-        pr = self.pr = github.find_pr(self.repo, self.branch, self.base) or github.create_pr(
-            self.repo, self.branch, self.base,
-            f"{self.issue.title} (#{number})",
-            f"Implements #{number}.\n\n{implemented.get('summary', '')}".strip(),
-        )  # fmt: skip
-
-        if blocking:
+    def review_and_fix(self, pr: PullRequest) -> None:
+        """One fresh review of the PR, all its findings posted on it, and one fix session
+        when any are critical. Raises when critical findings are left after the fix."""
+        github, config = self.p.github, self.p.config
+        review = self._session(self._review_prompt(pr), REVIEW_SCHEMA, config.review_model).output
+        critical, other = _strings(review.get("critical")), _strings(review.get("other"))
+        github.comment_pr(self.repo, pr.number, _review_comment(critical, other))
+        if not critical:
+            return
+        fix = self._session(self._fix_prompt(critical), FIX_SCHEMA, config.fix_model).output
+        left = _strings(fix.get("unresolved_critical"))
+        assert self.worktree is not None
+        self.p.workspace.push(self.worktree, self.branch)
+        if left:
             github.comment_pr(
-                self.repo, pr.number,
-                _findings(
-                    "Blocking review findings the implementing session left"
-                    if inside
-                    else "Blocking review findings left after the fix pass",
-                    blocking,
-                )
-                + (_findings("\n\nMinor findings", minor) if minor else ""),
-            )  # fmt: skip
-            raise _Failed("the review left blocking findings; see the pull request", pr)
+                self.repo, pr.number, _findings("Critical findings left after the fix", left)
+            )
+            raise _Failed("critical review findings are left after the fix; see the pull request", pr)
 
+    def merge(self, pr: PullRequest) -> Outcome:
+        """Wait for CI, merge when it is green or absent, and report."""
+        github = self.p.github
         ci = github.wait_for_ci(self.repo, pr.number, CI_TIMEOUT_MINUTES * 60)
         if ci == "red":
             raise _Failed("CI failed on the pull request", pr)
         if ci == "timeout":
             raise _Failed(f"CI did not finish within {CI_TIMEOUT_MINUTES} minutes", pr)
-
         github.merge_pr(self.repo, pr.number)
-        return self.finish([], minor)
+        return self.finish([])
 
-    def finish(self, warnings: list[str], minor: list[str] | None = None) -> Outcome:
+    def finish(self, warnings: list[str]) -> Outcome:
         """Everything after the merge. The work is in, so each step is best-effort."""
         github, number = self.p.github, self.issue.number
         pr = self.pr
         assert pr is not None
-        if minor:
-            self._attempt(
-                warnings, "record the minor findings",
-                lambda: github.comment_pr(
-                    self.repo, pr.number,
-                    _findings("Merged with minor review findings", minor),
-                ),
-            )  # fmt: skip
         self._attempt(warnings, "update the release pull request", self._update_release_pr)
         self._attempt(
             warnings, f"set the `{DONE}` label",
@@ -373,7 +357,7 @@ f"Commits so far could not be pushed; they are kept on branch "
         return text
 
     def _implement_prompt(self) -> str:
-        prompt = f"""/{self.p.config.implement_skill} Implement GitHub issue #{self.issue.number} of {self.repo}.
+        return f"""/{self.p.config.implement_skill} Implement GitHub issue #{self.issue.number} of {self.repo}.
 
 <issue>
 {self._issue_text()}
@@ -383,22 +367,19 @@ You are running unattended; nobody can answer questions during this session.
 
 - Your working directory is a git worktree on branch `{self.branch}`, created from `{self.base}`. Work only inside it.
 - Commit your work to this branch. Do not push, do not open a pull request, do not switch branches, and do not change the issue's labels: the caller does all of that.
-- If the issue is too vague to implement responsibly, change nothing and finish with status `needs_info`, putting your questions in `questions`.
+- Decide open questions yourself, as a reasonable engineer on this project would, and list each decision you made on your own in `decisions`, one sentence each.
+- Only if it is truly unclear what the issue asks for, change nothing and finish with status `needs_info`, putting your questions in `questions`.
 - If you cannot finish for another reason, finish with status `failed` and explain why in `summary`.
-- Otherwise finish with status `done` and a short `summary` of what you changed; it becomes the pull request description."""
-        if self.p.config.review != "inside":
-            return prompt
-        return f"""{prompt}
+- Otherwise finish with status `done` and a short `summary` of what you changed; it becomes the pull request description, with your decisions under it.
 
-No separate review follows this session, so review the finished change here, exactly once:
+Review the finished change here, exactly once, before you finish:
 
-- When the change is complete and committed, start one reviewing sub-agent, and only one, on the changes since `origin/{self.base}`. Give it the issue and ask for the findings that are real. This is the only review: do not run a review skill or other reviewers as well, and do not review a second time after fixing.
-- Sort every finding into blocking (the change must not be merged as it is: a bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss) or minor (worth noting, but fine to merge).
-- Fix the blocking findings, and the minor ones where the fix is cheap and safe. If a finding is wrong, leave the code alone and treat it as resolved. Run the project's tests and commit the fixes to this branch.
-- Finish by listing the findings that are still true of the code in `unresolved_blocking` and `unresolved_minor`, each one self-contained sentence naming the file and the problem. Return empty lists if nothing is left, and with any status other than `done`."""
+- When the change is complete and committed, start one reviewing sub-agent, and only one, on the changes since `origin/{self.base}`. Give it the issue and ask for the findings that are real. Do not run a review skill or other reviewers as well, and do not review a second time after fixing.
+- Fix what must not be merged as it is (a bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss), and the smaller findings where the fix is cheap and safe. If a finding is wrong, leave the code alone. Run the project's tests and commit the fixes to this branch.
+- A separate review of the pull request follows this session."""
 
-    def _review_prompt(self) -> str:
-        return f"""/{self.p.config.review_skill} Review the changes on branch `{self.branch}` since `origin/{self.base}`. They implement GitHub issue #{self.issue.number} of {self.repo}.
+    def _review_prompt(self, pr: PullRequest) -> str:
+        return f"""/{self.p.config.review_skill} Review pull request {pr.url}: the changes on branch `{self.branch}` since `origin/{self.base}`. They implement GitHub issue #{self.issue.number} of {self.repo}.
 
 <issue>
 {self._issue_text()}
@@ -407,25 +388,23 @@ No separate review follows this session, so review the finished change here, exa
 You are running unattended. Report only: do not change, commit or push anything.
 
 Sort every finding into one of two lists:
-- `blocking`: the change must not be merged as it is. A bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss.
-- `minor`: worth noting, but fine to merge.
+- `critical`: the change must not be merged as it is. A bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss.
+- `other`: worth noting, but fine to merge.
 
 Make each finding one self-contained sentence naming the file and the problem. Return empty lists if there is nothing to report."""
 
-    def _fix_prompt(self, blocking: list[str], minor: list[str]) -> str:
-        return f"""A reviewer examined the changes on branch `{self.branch}` (since `origin/{self.base}`), which implement GitHub issue #{self.issue.number} of {self.repo}.
+    def _fix_prompt(self, critical: list[str]) -> str:
+        return f"""A reviewer examined pull request {self.pr.url if self.pr else ""}: the changes on branch `{self.branch}` (since `origin/{self.base}`), which implement GitHub issue #{self.issue.number} of {self.repo}.
 
 <issue>
 {self._issue_text()}
 </issue>
 
-{_findings("Blocking findings", blocking) if blocking else "Blocking findings: none."}
+{_findings("Critical findings", critical)}
 
-{_findings("Minor findings", minor) if minor else "Minor findings: none."}
+You are running unattended. Fix these critical findings and nothing else: leave every other part of the change as it is. If a finding is wrong, leave the code alone and treat it as resolved. Run the project's tests. Commit your work to this branch; do not push. No review follows this session.
 
-You are running unattended. Fix the blocking findings, and the minor ones where the fix is cheap and safe. If a finding is wrong, leave the code alone and treat it as resolved. Run the project's tests. Commit your work to this branch; do not push.
-
-Finish by listing, in the reviewer's wording, the findings that are still true of the code: `unresolved_blocking` and `unresolved_minor`."""
+Finish by listing, in the reviewer's wording, the critical findings that are still true of the code in `unresolved_critical`; an empty list if none are."""
 
 
 def _strings(value: Any) -> list[str]:
@@ -433,6 +412,29 @@ def _strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         raise _Failed("a review session returned a malformed list of findings")
     return [str(item) for item in value if str(item).strip()]
+
+
+def _pr_body(number: int, implemented: dict[str, Any]) -> str:
+    """The PR description: the session's summary and the decisions it made on its own."""
+    body = f"Implements #{number}.\n\n{implemented.get('summary') or ''}".strip()
+    decisions = implemented.get("decisions")
+    if isinstance(decisions, list):
+        lines = [str(item) for item in decisions if str(item).strip()]
+        if lines:
+            body += "\n\n" + _findings("Decisions the agent made on its own", lines)
+    return body
+
+
+def _review_comment(critical: list[str], other: list[str]) -> str:
+    """Every finding of the PR review, in one comment."""
+    if not critical and not other:
+        return "PR review: no findings."
+    parts = ["PR review findings."]
+    if critical:
+        parts.append(_findings("Critical (to be fixed before merging)", critical))
+    if other:
+        parts.append(_findings("Other (not fixed by dstack)", other))
+    return "\n\n".join(parts)
 
 
 def _findings(heading: str, items: list[str]) -> str:
