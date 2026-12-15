@@ -55,6 +55,9 @@ FIX_SCHEMA: dict[str, Any] = {
     "required": ["unresolved_blocking", "unresolved_minor"],
 }
 
+# Agent sessions have no time limit; waiting for CI is the only wait that gives up.
+CI_TIMEOUT_MINUTES = 30
+
 RELEASE_HEADER = (
     "Rolling release maintained by dstack. Merging it is your call; "
     "the watcher never does.\n\n## Included issues\n"
@@ -90,7 +93,7 @@ class AgentPort(Protocol):
         prompt: str,
         cwd: Path,
         schema: dict[str, Any],
-        timeout_seconds: float,
+        model: str,
         log_path: Path,
     ) -> AgentRun: ...
 
@@ -167,7 +170,6 @@ class _Run:
         self.branch = branch
         self.log_path = log_path
         self.base = pipeline.config.integration_branch
-        self.deadline = pipeline.clock() + pipeline.config.run_timeout_minutes * 60
         self.worktree: Path | None = None
         self.pr: PullRequest | None = None
         self.unpushed = False
@@ -180,7 +182,9 @@ class _Run:
 
         inside = self.p.config.review == "inside"
         implemented = self._session(
-            self._implement_prompt(), IMPLEMENT_AND_REVIEW_SCHEMA if inside else IMPLEMENT_SCHEMA
+            self._implement_prompt(),
+            IMPLEMENT_AND_REVIEW_SCHEMA if inside else IMPLEMENT_SCHEMA,
+            self.p.config.model,
         ).output
         status = implemented.get("status")
         if status == "needs_info":
@@ -202,10 +206,14 @@ class _Run:
             blocking = _strings(implemented.get("unresolved_blocking"))
             minor = _strings(implemented.get("unresolved_minor"))
         else:
-            review = self._session(self._review_prompt(), REVIEW_SCHEMA).output
+            review = self._session(
+                self._review_prompt(), REVIEW_SCHEMA, self.p.config.review_model
+            ).output
             blocking, minor = _strings(review.get("blocking")), _strings(review.get("minor"))
             if blocking or minor:
-                fix = self._session(self._fix_prompt(blocking, minor), FIX_SCHEMA).output
+                fix = self._session(
+                    self._fix_prompt(blocking, minor), FIX_SCHEMA, self.p.config.fix_model
+                ).output
                 blocking = _strings(fix.get("unresolved_blocking"))
                 minor = _strings(fix.get("unresolved_minor"))
 
@@ -229,11 +237,11 @@ class _Run:
             )  # fmt: skip
             raise _Failed("the review left blocking findings; see the pull request", pr)
 
-        ci = github.wait_for_ci(self.repo, pr.number, self._remaining())
+        ci = github.wait_for_ci(self.repo, pr.number, CI_TIMEOUT_MINUTES * 60)
         if ci == "red":
             raise _Failed("CI failed on the pull request", pr)
         if ci == "timeout":
-            raise _Failed("CI did not finish within the run's time limit", pr)
+            raise _Failed(f"CI did not finish within {CI_TIMEOUT_MINUTES} minutes", pr)
 
         github.merge_pr(self.repo, pr.number)
         return self.finish([], minor)
@@ -326,18 +334,12 @@ f"Commits so far could not be pushed; they are kept on branch "
                 pass
 
     # -- helpers ------------------------------------------------------------
-    def _session(self, prompt: str, schema: dict[str, Any]) -> AgentRun:
+    def _session(self, prompt: str, schema: dict[str, Any], model: str) -> AgentRun:
         assert self.worktree is not None
-        run = self.p.agent.run(prompt, self.worktree, schema, self._remaining(), self.log_path)
-        if run.timed_out:
-            limit = self.p.config.run_timeout_minutes
-            raise _Failed(f"the run exceeded its limit of {limit} minutes")
+        run = self.p.agent.run(prompt, self.worktree, schema, model, self.log_path)
         if not run.ok:
             raise _Failed(run.error or "the agent session failed")
         return run
-
-    def _remaining(self) -> float:
-        return max(0.0, self.deadline - self.p.clock())
 
     def _attempt(self, warnings: list[str], what: str, step: Callable[[], None]) -> None:
         try:

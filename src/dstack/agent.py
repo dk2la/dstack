@@ -1,4 +1,7 @@
-"""Start a headless Claude session, enforce its timeout and capture its log."""
+"""Start a headless Claude session on a given model and capture its log.
+
+Sessions have no time limit: only `stop_all` (the watcher's Ctrl-C) ends one early.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +21,6 @@ class AgentRun:
     ok: bool
     output: dict[str, Any] = field(default_factory=dict)
     error: str = ""
-    timed_out: bool = False
     interrupted: bool = False
 
 
@@ -34,17 +36,16 @@ class Agent:
         prompt: str,
         cwd: Path,
         schema: dict[str, Any],
-        timeout_seconds: float,
+        model: str,
         log_path: Path,
     ) -> AgentRun:
-        """Run one session in `cwd` and return its structured result.
+        """Run one session on `model` in `cwd` and return its structured result.
 
         The session's whole output stream is appended to `log_path`.
         """
-        if timeout_seconds <= 0:
-            return AgentRun(ok=False, error="no time left for this session", timed_out=True)
         argv = [
             *self._command, "-p", prompt,
+            "--model", model,
             "--permission-mode", "auto",
             "--output-format", "stream-json", "--verbose",
             "--json-schema", json.dumps(schema),
@@ -63,18 +64,12 @@ class Agent:
                     self._running.add(process)
             except OSError as error:
                 return AgentRun(ok=False, error=f"could not start {self._command[0]}: {error}")
-            timed_out = False
             try:
-                process.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill(process)
+                process.wait()
             finally:
                 with self._lock:
                     self._running.discard(process)
 
-        if timed_out:
-            return AgentRun(ok=False, error="the session exceeded its time limit", timed_out=True)
         if self._stopping:
             return AgentRun(ok=False, error="the watcher was interrupted", interrupted=True)
         return _read_result(log_path, start, process.returncode)

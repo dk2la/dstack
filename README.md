@@ -122,12 +122,17 @@ dstack never pushes or merges to `master`, and never touches your own checkouts.
 | `repos` | `[]` | Repos to watch; `dstack add` appends here |
 | `allowlist` | `["dk2la"]` | Only these users' issues trigger runs |
 | `poll_interval_seconds` | `60` | Seconds between polls |
-| `run_timeout_minutes` | `90` | Limit for one issue's whole run, CI wait included |
 | `integration_branch` | `"develop"` | Agents branch from and merge into it |
 | `release_branch` | `"master"` | Target of the rolling release pull request |
 | `implement_skill` | `"mattpocock-skills:implement"` | Skill the implementing session starts with |
 | `review_skill` | `"mattpocock-skills:code-review"` | Skill the reviewing session starts with; used only when `review = "separate"` |
 | `review` | `"inside"` | Where the review happens. `"inside"`: one session per issue, which reviews its own change once, fixes what it finds and reports what is left. `"separate"`: a fresh review session, and a fix session when it finds anything. Any other value is an error |
+| `model` | `"claude-opus-5-5"` | Model of the main session, which implements a single issue |
+| `implement_model` | `"claude-opus-5-5"` | Model of the subagents that build a spec's tickets |
+| `review_model` | `"claude-opus-5-5"` | Model of every review session |
+| `fix_model` | `"claude-opus-5-5"` | Model of every fix session |
+
+Agent sessions have no time limit: a session that hangs shows in the UI by how long it has been running, and Ctrl-C on the watcher stops it. Waiting for CI gives up after 30 minutes, leaving the pull request open and the issue `agent-failed`.
 
 Environment variables: `DSTACK_HOME` moves the state directory (default `~/.dstack`); `DSTACK_ROOT` moves where `dstack.toml` and `runs/` are looked for (default: this repo).
 
