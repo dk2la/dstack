@@ -166,7 +166,7 @@ class Watcher:
         github: QueueGitHub,
         workspace: Clearable,
         agent: Stoppable,
-        run_issue: Callable[[str, Issue], Outcome],
+        run_task: Callable[[str, Task], Outcome],
         notifier: Reporter,
         *,
         tasks_per_repo: int = 1,
@@ -182,7 +182,7 @@ class Watcher:
         self.github = github
         self.workspace = workspace
         self.agent = agent
-        self.run_issue = run_issue
+        self.run_task = run_task
         self.notifier = notifier
         self.tasks_per_repo = tasks_per_repo
         self.sleep = sleep
@@ -249,23 +249,22 @@ class Watcher:
         if free <= 0:
             return
         tasks = queued_tasks(self.github, repo, self.github.list_issues(repo, READY))
-        # Spec runs are not built yet: an eligible spec is shown as queued but not started.
-        singles = [task for task in tasks if not task.is_spec]
         resolved = resolver(self.github, repo)
-        for task in eligible_tasks(singles, self.config.allowlist, resolved, limit=free):
+        for task in eligible_tasks(tasks, self.config.allowlist, resolved, limit=free):
             issue = task.issue
-            self.notifier.line(f"{repo}#{issue.number} {issue.title}: starting")
+            kind = f" (spec, {len(task.tickets)} tickets)" if task.is_spec else ""
+            self.notifier.line(f"{repo}#{issue.number} {issue.title}{kind}: starting")
             thread = threading.Thread(
-                target=self._task, args=(repo, issue), name=f"{repo}#{issue.number}", daemon=True
+                target=self._task, args=(repo, task), name=f"{repo}#{issue.number}", daemon=True
             )
             running.append(thread)
             thread.start()
 
-    def _task(self, repo: str, issue: Issue) -> None:
+    def _task(self, repo: str, task: Task) -> None:
         try:
-            outcome = self.run_issue(repo, issue)
+            outcome = self.run_task(repo, task)
         except Exception as error:  # noqa: BLE001 - the pipeline should never raise
-            self.notifier.line(f"{repo}#{issue.number}: run crashed: {error}")
+            self.notifier.line(f"{repo}#{task.number}: run crashed: {error}")
             return
         self.notifier.outcome(outcome)
         if outcome.paused_until is not None:
@@ -306,7 +305,8 @@ class Watcher:
         )
 
     def _recover(self, repo: str) -> None:
-        """Issues left `agent-in-progress` by an interrupted watcher become failed."""
+        """Issues left `agent-in-progress` by an interrupted watcher become failed: a
+        spec's tickets carry the label along with the spec, so they are covered too."""
         for issue in self.github.list_issues(repo, IN_PROGRESS):
             self.github.set_state(repo, issue.number, FAILED)
             self.github.comment(

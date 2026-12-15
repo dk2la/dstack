@@ -1,4 +1,9 @@
-"""One issue, start to finish: implement, open a PR, review it, fix, merge, report.
+"""One task, start to finish: implement, open a PR, review it, fix, merge, report.
+
+A task is a single issue or a spec. A single issue is built by one session with
+`implement_skill`; a spec by one main session with `implement_spec_skill`, whose
+subagents build its tickets in parallel and merge them into the spec branch.
+Everything after that is the same for both: one PR into the integration branch.
 
 The implementing session reviews its own change inside. Once the pull request is open,
 a fresh session that never saw the code being written reviews it and changes nothing;
@@ -20,7 +25,8 @@ from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.pause import format_reset
-from dstack.workspace import branch_name
+from dstack.tasks import Task
+from dstack.workspace import branch_name, spec_branch_name
 
 IMPLEMENT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -32,6 +38,32 @@ IMPLEMENT_SCHEMA: dict[str, Any] = {
         "decisions": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["status", "summary", "questions", "decisions"],
+}
+# The spec's main session. With background subagents Claude Code asks for the
+# structured result at every turn end, so the session answers `in_progress` until
+# it is finished; the agent port reads the last answer, and `in_progress` there
+# means the session stopped before it finished.
+SPEC_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["in_progress", "done", "failed", "needs_info"]},
+        "summary": {"type": "string"},
+        "questions": {"type": "string"},
+        "decisions": {"type": "array", "items": {"type": "string"}},
+        "tickets": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "merged": {"type": "boolean"},
+                    "note": {"type": "string"},
+                },
+                "required": ["number", "merged"],
+            },
+        },
+    },
+    "required": ["status", "summary", "questions", "decisions", "tickets"],
 }
 # The PR review. Critical: a bug, broken tests, an unmet requirement, a security
 # problem or data loss. Only critical findings block the merge.
@@ -81,6 +113,9 @@ class WorkspacePort(Protocol):
     ) -> None: ...
 
 
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path: ...
+
+
 class AgentPort(Protocol):
     def run(
         self,
@@ -89,6 +124,8 @@ class AgentPort(Protocol):
         schema: dict[str, Any],
         model: str,
         log_path: Path,
+        agents: dict[str, dict[str, str]] | None = None,
+        system_prompt: str = "",
     ) -> AgentRun: ...
 
 
@@ -140,15 +177,16 @@ class Pipeline:
         self.runs_dir = runs_dir
         self.clock = clock
 
-    def run(self, repo: str, issue: Issue) -> Outcome:
-        """Take one issue from `ready-for-agent` to done, needs-info or failed.
+    def run(self, repo: str, task: Task) -> Outcome:
+        """Take one task from `ready-for-agent` to done, needs-info or failed.
 
         Never raises: whatever goes wrong becomes a failed outcome.
         """
+        issue = task.issue
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         log_path = self.runs_dir / repo.replace("/", "--") / f"issue-{issue.number}-{stamp}.log"
-        branch = branch_name(issue.number, issue.title)
-        run = _Run(self, repo, issue, branch, log_path)
+        name = spec_branch_name if task.is_spec else branch_name
+        run = _Run(self, repo, task, name(issue.number, issue.title), log_path)
         try:
             return run.work()
         except _Failed as failure:
@@ -163,27 +201,28 @@ class Pipeline:
 
 class _Run:
     def __init__(
-        self, pipeline: Pipeline, repo: str, issue: Issue, branch: str, log_path: Path
+        self, pipeline: Pipeline, repo: str, task: Task, branch: str, log_path: Path
     ) -> None:
         self.p = pipeline
         self.repo = repo
-        self.issue = issue
+        self.task = task
+        self.issue = task.issue
+        # Every issue the task labels and closes: the spec first, then its tickets.
+        self.issues = (task.issue, *task.tickets)
         self.branch = branch
         self.log_path = log_path
         self.base = pipeline.config.integration_branch
         self.worktree: Path | None = None
         self.pr: PullRequest | None = None
         self.unpushed = False
+        self._text: str | None = None
 
     # -- the happy path -----------------------------------------------------
     def work(self) -> Outcome:
-        github, workspace, number = self.p.github, self.p.workspace, self.issue.number
-        github.set_state(self.repo, number, IN_PROGRESS)
-        self.worktree = workspace.create_worktree(self.repo, self.branch, self.base)
-
-        implemented = self._session(
-            self._implement_prompt(), IMPLEMENT_SCHEMA, self.p.config.model
-        ).output
+        github, number = self.p.github, self.issue.number
+        for issue in self.issues:
+            github.set_state(self.repo, issue.number, IN_PROGRESS)
+        implemented = self._spec_session() if self.task.is_spec else self._issue_session()
         status = implemented.get("status")
         if status == "needs_info":
             questions = str(implemented.get("questions") or implemented.get("summary") or "")
@@ -192,15 +231,55 @@ class _Run:
                 "The agent needs more information before it can start:\n\n"
                 f"{questions}\n\nAnswer here, then re-add `ready-for-agent`.",
             )  # fmt: skip
-            github.set_state(self.repo, number, NEEDS_INFO)
+            for issue in self.issues:
+                github.set_state(self.repo, issue.number, NEEDS_INFO)
             return self._outcome("needs-info", "the agent asked for more information")
+        summary = implemented.get("summary") or "no explanation given"
+        if status == "in_progress":
+            raise _Failed(f"the session ended before it finished: {summary}")
         if status != "done":
-            summary = implemented.get("summary") or "no explanation given"
             raise _Failed(f"the agent could not finish: {summary}")
+        if self.task.is_spec:
+            self._check_merged(implemented)
 
-        pr = self.open_pr(_pr_body(number, implemented))
+        pr = self.open_pr(_pr_body(self.task, implemented))
         self.review_and_fix(pr)
         return self.merge(pr)
+
+    def _issue_session(self) -> dict[str, Any]:
+        """A single issue: one session with the implement skill on a fresh branch."""
+        self.worktree = self.p.workspace.create_worktree(self.repo, self.branch, self.base)
+        return self._session(self._implement_prompt(), IMPLEMENT_SCHEMA, self.p.config.model).output
+
+    def _spec_session(self) -> dict[str, Any]:
+        """A spec: one main session with implement-spec on the spec branch; its
+        subagents run on the models of their roles."""
+        config = self.p.config
+        self.worktree = self.p.workspace.open_spec_branch(self.repo, self.branch, self.base)
+        return self._session(
+            self._spec_prompt(), SPEC_SCHEMA, config.model,
+            agents=_subagent_types(config), system_prompt=_tracker_rules(self.repo),
+        ).output  # fmt: skip
+
+    def _check_merged(self, implemented: dict[str, Any]) -> None:
+        """A finished spec has every ticket merged into the spec branch."""
+        reported = implemented.get("tickets")
+        merged: set[int] = set()
+        notes: dict[int, str] = {}
+        if isinstance(reported, list):
+            for entry in reported:
+                if not isinstance(entry, dict) or not isinstance(entry.get("number"), int):
+                    continue
+                if entry.get("merged") is True:
+                    merged.add(entry["number"])
+                elif entry.get("note"):
+                    notes[entry["number"]] = str(entry["note"])
+        missing = [ticket.number for ticket in self.task.tickets if ticket.number not in merged]
+        if missing:
+            listed = ", ".join(
+                f"#{n} ({notes[n]})" if n in notes else f"#{n}" for n in missing
+            )
+            raise _Failed(f"tickets not merged into the spec branch: {listed}")
 
     # The post-implementation stage: PR, PR review, critical-only fix, CI, merge.
     # Each step is its own method so a spec run can drive the same steps.
@@ -252,10 +331,11 @@ class _Run:
         pr = self.pr
         assert pr is not None
         self._attempt(warnings, "update the release pull request", self._update_release_pr)
-        self._attempt(
-            warnings, f"set the `{DONE}` label",
-            lambda: github.set_state(self.repo, number, DONE),
-        )  # fmt: skip
+        for issue in self.issues:
+            self._attempt(
+                warnings, f"set the `{DONE}` label on #{issue.number}",
+                lambda n=issue.number: github.set_state(self.repo, n, DONE),
+            )  # fmt: skip
         note = f"Merged into `{self.base}`: {pr.url}"
         if warnings:
             note += "\n\nBut dstack could not " + "; could not ".join(warnings) + "."
@@ -263,6 +343,14 @@ class _Run:
             github.comment(self.repo, number, note)
         except Exception:  # noqa: BLE001
             pass
+        for ticket in self.task.tickets:
+            try:
+                github.comment(
+                    self.repo, ticket.number,
+                    f"Merged into `{self.base}` with spec #{number}: {pr.url}",
+                )  # fmt: skip
+            except Exception:  # noqa: BLE001
+                pass
         detail = f"merged into {self.base}"
         if warnings:
             detail += f" (could not {'; could not '.join(warnings)})"
@@ -272,14 +360,14 @@ class _Run:
         github, config = self.p.github, self.p.config
         head, base = config.integration_branch, config.release_branch
         release = github.find_pr(self.repo, head, base)
+        existing = release.body if release is not None else ""
+        body = existing
+        for issue in self.issues:
+            body = release_body(body, issue)
         if release is None:
-            github.create_pr(
-                self.repo, head, base, f"Release: {head} → {base}", release_body("", self.issue)
-            )
-        else:
-            body = release_body(release.body, self.issue)
-            if body != release.body:
-                github.edit_pr_body(self.repo, release.number, body)
+            github.create_pr(self.repo, head, base, f"Release: {head} → {base}", body)
+        elif body != release.body:
+            github.edit_pr_body(self.repo, release.number, body)
 
     # -- the failure path -----------------------------------------------------
     def fail(self, reason: str, pr: PullRequest | None) -> Outcome:
@@ -306,10 +394,11 @@ f"Commits so far could not be pushed; they are kept on branch "
             )
         lines += ["", "Re-add `ready-for-agent` to retry."]
         outcome = self._outcome("failed", reason)
-        try:
-            github.set_state(self.repo, number, FAILED)
-        except Exception:  # noqa: BLE001 - the watcher relabels once GitHub is back
-            outcome.label_set = False
+        for issue in self.issues:
+            try:
+                github.set_state(self.repo, issue.number, FAILED)
+            except Exception:  # noqa: BLE001 - the watcher relabels once GitHub is back
+                outcome.label_set = False
         try:
             github.comment(self.repo, number, "\n".join(lines))
         except Exception:  # noqa: BLE001
@@ -326,9 +415,11 @@ f"Commits so far could not be pushed; they are kept on branch "
                 pass
 
     # -- helpers ------------------------------------------------------------
-    def _session(self, prompt: str, schema: dict[str, Any], model: str) -> AgentRun:
+    def _session(
+        self, prompt: str, schema: dict[str, Any], model: str, **extra: Any
+    ) -> AgentRun:
         assert self.worktree is not None
-        run = self.p.agent.run(prompt, self.worktree, schema, model, self.log_path)
+        run = self.p.agent.run(prompt, self.worktree, schema, model, self.log_path, **extra)
         if run.usage_limit_resets_at is not None:
             resets = run.usage_limit_resets_at
             raise _Failed(
@@ -357,8 +448,19 @@ f"Commits so far could not be pushed; they are kept on branch "
         )
 
     def _issue_text(self) -> str:
-        issue = self.issue
-        text = f"# {issue.title} (#{issue.number})\n\n{issue.body.strip() or '(no description)'}"
+        """The issue, or the spec and every ticket, each with its allowlisted discussion."""
+        if self._text is None:
+            parts = [self._one_issue_text(self.issue, "#")]
+            parts += [self._one_issue_text(ticket, "## Ticket") for ticket in self.task.tickets]
+            self._text = "\n\n".join(parts)
+        return self._text
+
+    def _one_issue_text(self, issue: Issue, heading: str) -> str:
+        if heading == "#":
+            text = f"# {issue.title} (#{issue.number})"
+        else:
+            text = f"{heading} #{issue.number}: {issue.title}"
+        text += f"\n\n{issue.body.strip() or '(no description)'}"
         allowed = {name.lower() for name in self.p.config.allowlist}
         comments = [
             (author, body)
@@ -366,10 +468,45 @@ f"Commits so far could not be pushed; they are kept on branch "
             if author.lower() in allowed
         ]
         if comments:
-            text += "\n\n## Discussion on the issue\n"
+            text += f"\n\n### Discussion on #{issue.number}\n"
             for author, body in comments:
                 text += f"\n**{author}:**\n{body.strip()}\n"
         return text
+
+    def _what(self) -> str:
+        """What the change implements, for the review and fix prompts."""
+        if self.task.is_spec:
+            tickets = ", ".join(f"#{ticket.number}" for ticket in self.task.tickets)
+            return f"spec #{self.issue.number} of {self.repo} and its tickets {tickets}"
+        return f"GitHub issue #{self.issue.number} of {self.repo}"
+
+    def _spec_prompt(self) -> str:
+        tickets = ", ".join(f"#{ticket.number}" for ticket in self.task.tickets)
+        return f"""/{self.p.config.implement_spec_skill} Implement spec #{self.issue.number} of {self.repo} ("{self.issue.title}") and its tickets {tickets}.
+
+<spec>
+{self._issue_text()}
+</spec>
+
+You are running unattended; nobody can answer questions during this session.
+
+- The integration branch is `{self.branch}`, created from `{self.base}`; your working directory is a git worktree on it, in dstack's private clone. Merge every ticket into it. Do not push, do not open a pull request, and do not change any issue's labels: dstack does all of that.
+- Decide open questions yourself, as a reasonable engineer on this project would, and list each decision you made on your own in `decisions`, one sentence each.
+- Only if it is truly unclear what the spec asks for, change nothing and finish with status `needs_info`, putting your questions in `questions`.
+- If you cannot finish, finish with status `failed` and explain why in `summary`.
+- Otherwise finish with status `done` and a short `summary` of what the spec changed; it becomes the pull request description, with your decisions under it.
+- In `tickets`, report every ticket with whether it was merged into `{self.branch}`, and a short `note` for one that was not.
+
+Subagents, roles and models (dstack sets these; follow them exactly):
+- Every implementer subagent: Agent tool with subagent_type "ticket-implementer", run_in_background true, isolation "worktree", and a description that starts with "Ticket #<number>: ".
+- Every merger subagent: subagent_type "ticket-merger", description starting with "Merge #<number>: ".
+- When the code-review skill launches its reviewer subagents: subagent_type "spec-reviewer", description starting with "Review: ".
+- The one subagent that fixes the review findings: subagent_type "spec-fixer", description starting with "Fix: ".
+Do not pass a `model` parameter to the Agent tool; the subagent types carry their models.
+
+Your structured result: each time your turn ends while background subagents are still running, you may be asked for it. Until every ticket is merged (or has failed), the code review and the fix are done and the worktrees are cleaned up, answer with status "in_progress". When everything is finished, call the StructuredOutput tool once more with the final status, summary, decisions and tickets; dstack reads only that last one.
+
+A separate review of the pull request follows this session."""
 
     def _implement_prompt(self) -> str:
         return f"""/{self.p.config.implement_skill} Implement GitHub issue #{self.issue.number} of {self.repo}.
@@ -394,7 +531,7 @@ Review the finished change here, exactly once, before you finish:
 - A separate review of the pull request follows this session."""
 
     def _review_prompt(self, pr: PullRequest) -> str:
-        return f"""/{self.p.config.review_skill} Review pull request {pr.url}: the changes on branch `{self.branch}` since `origin/{self.base}`. They implement GitHub issue #{self.issue.number} of {self.repo}.
+        return f"""/{self.p.config.review_skill} Review pull request {pr.url}: the changes on branch `{self.branch}` since `origin/{self.base}`. They implement {self._what()}.
 
 <issue>
 {self._issue_text()}
@@ -409,7 +546,7 @@ Sort every finding into one of two lists:
 Make each finding one self-contained sentence naming the file and the problem. Return empty lists if there is nothing to report."""
 
     def _fix_prompt(self, critical: list[str]) -> str:
-        return f"""A reviewer examined pull request {self.pr.url if self.pr else ""}: the changes on branch `{self.branch}` (since `origin/{self.base}`), which implement GitHub issue #{self.issue.number} of {self.repo}.
+        return f"""A reviewer examined pull request {self.pr.url if self.pr else ""}: the changes on branch `{self.branch}` (since `origin/{self.base}`), which implement {self._what()}.
 
 <issue>
 {self._issue_text()}
@@ -429,15 +566,70 @@ def _strings(value: Any) -> list[str]:
     return [str(item) for item in value if str(item).strip()]
 
 
-def _pr_body(number: int, implemented: dict[str, Any]) -> str:
-    """The PR description: the session's summary and the decisions it made on its own."""
-    body = f"Implements #{number}.\n\n{implemented.get('summary') or ''}".strip()
+def _pr_body(task: Task, implemented: dict[str, Any]) -> str:
+    """The PR description: what it implements, the session's summary and the
+    decisions it made on its own."""
+    if task.is_spec:
+        lines = [f"- #{ticket.number}: {ticket.title}" for ticket in task.tickets]
+        head = f"Implements spec #{task.number} and its tickets:\n" + "\n".join(lines)
+    else:
+        head = f"Implements #{task.number}."
+    body = f"{head}\n\n{implemented.get('summary') or ''}".strip()
     decisions = implemented.get("decisions")
     if isinstance(decisions, list):
         lines = [str(item) for item in decisions if str(item).strip()]
         if lines:
             body += "\n\n" + _findings("Decisions the agent made on its own", lines)
     return body
+
+
+def _subagent_types(config: Config) -> dict[str, dict[str, str]]:
+    """The spec session's subagent types, one per role, each on its role's model.
+
+    The Agent tool's own `model` parameter takes only aliases, so a configured
+    model id reaches a subagent through its type."""
+    return {
+        "ticket-implementer": {
+            "description": "Implements one ticket of a spec in its own worktree and branch (implement-spec implementer subagent).",
+            "prompt": "You are an implementer subagent of the implement-spec skill. Do exactly the task you are given: one ticket, in your own worktree on your own branch, test-first with the tdd skill. Commit your work. Never push.",
+            "model": config.implement_model,
+        },
+        "ticket-merger": {
+            "description": "Merges one finished ticket branch into the spec's integration branch (implement-spec merger subagent).",
+            "prompt": "You are a merger subagent of the implement-spec skill. Merge the ticket branch you are given into the integration branch, resolve conflicts, make sure the tests pass, commit. Never push.",
+            "model": config.implement_model,
+        },
+        "spec-reviewer": {
+            "description": "Reviews the integration branch along one axis for the code-review skill. Report only, change nothing.",
+            "prompt": "You are a reviewer subagent of the code-review skill. Review exactly what you are asked to review and report findings. Change nothing.",
+            "model": config.review_model,
+        },
+        "spec-fixer": {
+            "description": "Fixes the findings of the spec's code review on the integration branch.",
+            "prompt": "You are the fixing subagent of the implement-spec skill. Fix the review findings you are given on the integration branch, keep the tests green, commit. Never push.",
+            "model": config.fix_model,
+        },
+    }
+
+
+def _tracker_rules(repo: str) -> str:
+    """How the skills reach the issue tracker, for repos that never ran
+    /setup-matt-pocock-skills; appended to the spec session's system prompt."""
+    return f"""## Agent skills (provided by dstack)
+
+### Issue tracker
+
+Issues and specs for this repo live as GitHub issues in {repo}. Use the `gh` CLI, read-only: read an issue with `gh issue view <number> --json number,title,body,labels,comments`; a spec's tickets are its sub-issues (`gh api repos/{repo}/issues/<spec>/sub_issues`). A ticket lists its blockers in its `## Blocked by` section.
+
+Work is closed through a pull request that dstack opens after this session ends. So: do not open, mark ready or merge any PR, do not push, do not comment on, label or close issues. "Resolve each ticket the way the issue tracker closes work" means: have it merged into the integration branch and report it in your final result.
+
+### Triage labels
+
+Defaults: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. Not used in this session.
+
+### Domain docs
+
+Single-context: read GLOSSARY.md and docs/adr/ if the repo has them."""
 
 
 def _review_comment(critical: list[str], other: list[str]) -> str:

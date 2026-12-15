@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from dstack.workspace import Workspace, WorkspaceError, branch_name
+from dstack.workspace import Workspace, WorkspaceError, branch_issue, branch_name, spec_branch_name
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -146,3 +146,20 @@ def test_clear_worktrees_removes_everything_left_behind(workspace: Workspace):
 
     assert not worktree.exists()
     assert workspace.create_worktree("dk2la/demo", "issue-1-x", "develop").exists()
+
+
+def test_a_spec_branch_is_named_from_the_parent_issue():
+    assert spec_branch_name(6, "Spec: more text helpers") == "spec/6-spec-more-text-helpers"
+    assert branch_issue("spec/6-spec-more-text-helpers") == 6
+
+
+def test_a_spec_branch_starts_from_develop_and_is_pushed(workspace: Workspace, remote: Path):
+    worktree = workspace.open_spec_branch("dk2la/demo", "spec/6-helpers", "develop")
+    assert git(worktree, "rev-parse", "HEAD") == git(remote, "rev-parse", "develop")
+    commit(worktree, "helpers.txt", "helpers")
+
+    workspace.push(worktree, "spec/6-helpers")
+
+    assert git(remote, "log", "-1", "--format=%s", "spec/6-helpers") == "helpers"
+    workspace.remove_worktree("dk2la/demo", worktree, "spec/6-helpers")
+    assert not worktree.exists()

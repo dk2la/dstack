@@ -17,6 +17,7 @@ def test_missing_file_gives_plan_defaults(tmp_path: Path):
         integration_branch="develop",
         release_branch="master",
         implement_skill="mattpocock-skills:implement",
+        implement_spec_skill="mattpocock-skills:implement-spec",
         review_skill="mattpocock-skills:code-review",
         model="claude-opus-5-5",
         implement_model="claude-opus-5-5",

@@ -48,10 +48,14 @@ class Agent:
         schema: dict[str, Any],
         model: str,
         log_path: Path,
+        agents: dict[str, dict[str, str]] | None = None,
+        system_prompt: str = "",
     ) -> AgentRun:
         """Run one session on `model` in `cwd` and return its structured result.
 
-        The session's whole output stream is appended to `log_path`.
+        `agents` defines the subagent types the session may start, each on its own
+        model; `system_prompt` is appended to Claude Code's system prompt. The
+        session's whole output stream is appended to `log_path`.
         """
         argv = [
             *self._command, "-p", prompt,
@@ -60,6 +64,10 @@ class Agent:
             "--output-format", "stream-json", "--verbose",
             "--json-schema", json.dumps(schema),
         ]  # fmt: skip
+        if agents:
+            argv += ["--agents", json.dumps(agents)]
+        if system_prompt:
+            argv += ["--append-system-prompt", system_prompt]
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log:
             start = log.tell()
@@ -108,7 +116,15 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
 
 
 def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun:
+    """The session's result: the last structured output it gave.
+
+    A session with background subagents ends a turn, and writes a result, each time
+    one of them finishes; only some of those results carry structured output, and
+    the last one that does is the session's answer. An error in the very last result
+    still fails the session.
+    """
     result: dict[str, Any] | None = None
+    structured: dict[str, Any] | None = None
     rejected_until: float | None = None
     with log_path.open("rb") as log:
         log.seek(start)
@@ -124,6 +140,8 @@ def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun
                 continue
             if event.get("type") == "result":
                 result = event
+                if isinstance(event.get("structured_output"), dict):
+                    structured = event["structured_output"]
             elif event.get("type") == "rate_limit_event":
                 info = event.get("rate_limit_info")
                 if isinstance(info, dict) and info.get("status") == "rejected":
@@ -141,10 +159,9 @@ def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun
     if result.get("is_error") or result.get("subtype") != "success":
         detail = result.get("result") or result.get("subtype") or "unknown error"
         return AgentRun(ok=False, error=f"the session reported an error: {detail}")
-    output = result.get("structured_output")
-    if not isinstance(output, dict):
+    if structured is None:
         return AgentRun(ok=False, error="the session returned no structured result")
-    return AgentRun(ok=True, output=output)
+    return AgentRun(ok=True, output=structured)
 
 
 def _usage_limit(result: dict[str, Any], rejected_until: float | None) -> float | None:

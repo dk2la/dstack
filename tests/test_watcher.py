@@ -10,11 +10,12 @@ from dstack.config import Config
 from dstack.github import Issue
 from dstack.notify import Notifier, outcome_line
 from dstack.pipeline import Outcome, Pipeline
+from dstack.tasks import Task
 from dstack.watcher import AlreadyRunning, Watcher, watcher_lock
 
 from dstack.agent import AgentRun
 
-from .fakes import FakeAgent, FakeClock, FakeGitHub, FakeNotifier, FakeWorkspace, done, make_issue
+from .fakes import FakeAgent, FakeClock, FakeGitHub, FakeNotifier, FakeWorkspace, done, make_issue, spec_done
 
 DEMO, OTHER = "dk2la/demo", "dk2la/other"
 
@@ -34,14 +35,14 @@ class World:
         self.pause_file = tmp_path / "home" / "paused-until"
         self.watcher = self.build(self.pipeline.run)
 
-    def build(self, run_issue, on_sleep=None, on_pass_end=None) -> Watcher:
+    def build(self, run_task, on_sleep=None, on_pass_end=None) -> Watcher:
         def nap(seconds: float) -> None:
             self.naps.append(seconds)
             if on_sleep:
                 on_sleep()
 
         return Watcher(
-            self.config, self.github, self.workspace, self.agent, run_issue,
+            self.config, self.github, self.workspace, self.agent, run_task,
             self.notifier, sleep=nap, on_pass_end=on_pass_end,
             clock=self.clock, pause_file=self.pause_file,
         )  # fmt: skip
@@ -110,13 +111,14 @@ def test_one_task_per_repo_and_repos_in_parallel(tmp_path: Path):
     both_started = threading.Barrier(3, timeout=10)
     started: list[tuple[str, int]] = []
 
-    def run_issue(repo: str, issue: Issue) -> Outcome:
+    def run_task(repo: str, task: Task) -> Outcome:
+        issue = task.issue
         started.append((repo, issue.number))
         both_started.wait()
         release.wait(timeout=10)
         return Outcome(repo, issue, "done", "ok", tmp_path / "log")
 
-    watcher = world.build(run_issue)
+    watcher = world.build(run_task)
     watcher.poll()
     both_started.wait()  # both repos' first tasks are running at once
     watcher.poll()  # both repos are busy: nothing new may start
@@ -375,17 +377,31 @@ def test_a_ticket_of_a_spec_is_never_started_on_its_own(world: World):
     assert world.agent.sessions == []
 
 
-def test_an_eligible_spec_stays_queued_until_spec_runs_land(world: World):
+def test_an_eligible_spec_is_run_with_its_tickets(world: World):
     world.github.add(DEMO, make_issue(1))
     world.github.add(DEMO, make_issue(2, labels=()))
     world.github.link(DEMO, 1, 2)
     world.github.add(DEMO, make_issue(3))
+    world.agent.spec = spec_done(2)
 
     world.watcher.run(once=True)
 
-    assert world.github.labels(1) == ("ready-for-agent",)
-    assert world.github.labels(2) == ()
-    assert world.github.labels(3) == ("agent-done",)
+    assert world.github.labels(1) == ("agent-done",)
+    assert world.github.labels(2) == ("agent-done",)
+    assert world.github.labels(3) == ("ready-for-agent",)  # one task per repo at a time
+    assert [outcome.issue.number for outcome in world.notifier.outcomes] == [1]
+
+
+def test_a_spec_and_its_tickets_left_in_progress_become_failed_at_start(world: World):
+    world.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
+    world.github.add(DEMO, make_issue(2, labels=("agent-in-progress",)))
+    world.github.link(DEMO, 1, 2)
+
+    world.watcher.run(once=True)
+
+    assert world.github.labels(1) == ("agent-failed",)
+    assert world.github.labels(2) == ("agent-failed",)
+    assert world.agent.sessions == []
 
 
 def test_a_sub_issue_of_a_closed_parent_is_worked_as_a_single_issue(world: World):

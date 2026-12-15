@@ -126,9 +126,10 @@ dstack never pushes or merges to `master`, and never touches your own checkouts.
 | `poll_interval_seconds` | `60` | Seconds between polls |
 | `integration_branch` | `"develop"` | Agents branch from and merge into it |
 | `release_branch` | `"master"` | Target of the rolling release pull request |
-| `implement_skill` | `"mattpocock-skills:implement"` | Skill the implementing session starts with |
+| `implement_skill` | `"mattpocock-skills:implement"` | Skill the session that implements a single issue starts with |
+| `implement_spec_skill` | `"mattpocock-skills:implement-spec"` | Skill the main session of a spec starts with |
 | `review_skill` | `"mattpocock-skills:code-review"` | Skill the pull request review session starts with |
-| `model` | `"claude-opus-5-5"` | Model of the main session, which implements a single issue |
+| `model` | `"claude-opus-5-5"` | Model of the main session, which implements a single issue or drives a spec |
 | `implement_model` | `"claude-opus-5-5"` | Model of the subagents that build a spec's tickets |
 | `review_model` | `"claude-opus-5-5"` | Model of every review session: the one inside implementation and the pull request review |
 | `fix_model` | `"claude-opus-5-5"` | Model of every fix session, including the fix of critical pull request findings |

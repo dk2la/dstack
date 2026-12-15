@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 ISSUE_BRANCH_PREFIX = "issue-"
+SPEC_BRANCH_PREFIX = "spec/"
 UNPUSHED_PREFIX = "unpushed/"
 
 
@@ -20,14 +21,20 @@ class WorkspaceError(Exception):
     """A git operation failed."""
 
 
-def branch_name(number: int, title: str) -> str:
+def branch_name(number: int, title: str, prefix: str = ISSUE_BRANCH_PREFIX) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].rstrip("-")
-    return f"{ISSUE_BRANCH_PREFIX}{number}-{slug}" if slug else f"{ISSUE_BRANCH_PREFIX}{number}"
+    return f"{prefix}{number}-{slug}" if slug else f"{prefix}{number}"
+
+
+def spec_branch_name(number: int, title: str) -> str:
+    """The spec branch, named from the spec's parent issue."""
+    return branch_name(number, title, SPEC_BRANCH_PREFIX)
 
 
 def branch_issue(branch: str) -> int | None:
-    """The issue a branch named by `branch_name` belongs to, whatever its title was then."""
-    match = re.fullmatch(rf"{ISSUE_BRANCH_PREFIX}(\d+)(-.*)?", branch)
+    """The issue (or spec) a branch named by `branch_name` belongs to, whatever its
+    title was then."""
+    match = re.fullmatch(rf"(?:{ISSUE_BRANCH_PREFIX}|{SPEC_BRANCH_PREFIX})(\d+)(-.*)?", branch)
     return int(match.group(1)) if match else None
 
 
@@ -64,18 +71,29 @@ class Workspace:
         remote is ignored here and replaced when this run pushes.
         """
         clone = self.ensure_clone(repo)
-        path = self.home / "worktrees" / f"{repo.replace('/', '--')}--{branch}"
+        path = self.home / "worktrees" / f"{repo.replace('/', '--')}--{branch.replace('/', '--')}"
         self._discard(clone, path)
         path.parent.mkdir(parents=True, exist_ok=True)
         _git(clone, "worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{base}")
         return path
 
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path:
+        """A worktree on the spec branch, where the spec's main session runs.
+
+        For now the branch always starts fresh from the remote `base`, like an
+        issue branch. This is the seam where a rerun will reuse the remote spec
+        branch instead, keeping the tickets already merged into it.
+        """
+        return self.create_worktree(repo, branch, base)
+
     def commits_ahead(self, worktree: Path, base: str) -> int:
         return int(_git(worktree, "rev-list", "--count", f"origin/{base}..HEAD"))
 
     def push(self, worktree: Path, branch: str) -> None:
-        if not branch.startswith(ISSUE_BRANCH_PREFIX):
-            raise WorkspaceError(f"refusing to push {branch}: dstack only pushes issue branches")
+        if not branch.startswith((ISSUE_BRANCH_PREFIX, SPEC_BRANCH_PREFIX)):
+            raise WorkspaceError(
+                f"refusing to push {branch}: dstack only pushes issue and spec branches"
+            )
         # Forced, because a retry replaces the earlier attempt's branch.
         _git(worktree, "push", "--force", "origin", f"HEAD:refs/heads/{branch}")
 

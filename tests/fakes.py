@@ -169,6 +169,7 @@ class FakeWorkspace:
         self.fail_create = False
         self.fail_push = False
         self.kept_branches: list[str] = []
+        self.spec_branches: list[str] = []
 
     def create_worktree(self, repo: str, branch: str, base: str) -> Path:
         if self.fail_create:
@@ -180,6 +181,10 @@ class FakeWorkspace:
         self.active.add(path)
         self.created.append((repo, branch, base))
         return path
+
+    def open_spec_branch(self, repo: str, branch: str, base: str) -> Path:
+        self.spec_branches.append(branch)
+        return self.create_worktree(repo, branch, base)
 
     def commits_ahead(self, worktree: Path, base: str) -> int:
         return self.commits
@@ -216,6 +221,28 @@ def done(summary: str = "Implemented it.", decisions: list[str] | None = None) -
     )
 
 
+def spec_done(
+    *merged: int,
+    failed: tuple[int, ...] = (),
+    summary: str = "Built the spec.",
+    decisions: list[str] | None = None,
+    status: str = "done",
+) -> AgentRun:
+    """A spec session's final answer: which tickets it merged into the spec branch."""
+    tickets = [{"number": n, "merged": True} for n in merged]
+    tickets += [{"number": n, "merged": False, "note": "tests fail"} for n in failed]
+    return AgentRun(
+        ok=True,
+        output={
+            "status": status,
+            "summary": summary,
+            "questions": "",
+            "decisions": decisions or [],
+            "tickets": tickets,
+        },
+    )
+
+
 def findings(critical: list[str] | None = None, other: list[str] | None = None) -> AgentRun:
     """The PR review's answer."""
     return AgentRun(ok=True, output={"critical": critical or [], "other": other or []})
@@ -231,6 +258,7 @@ class FakeAgent:
 
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.implement: AgentRun = done()
+        self.spec: AgentRun = spec_done()
         self.review: AgentRun = findings()
         self.fix: AgentRun = fixed()
         self.sessions: list[Session] = []
@@ -239,16 +267,27 @@ class FakeAgent:
         self.stopped = False
 
     def run(
-        self, prompt: str, cwd: Path, schema: dict[str, Any], model: str, log_path: Path
+        self,
+        prompt: str,
+        cwd: Path,
+        schema: dict[str, Any],
+        model: str,
+        log_path: Path,
+        agents: dict[str, dict[str, str]] | None = None,
+        system_prompt: str = "",
     ) -> AgentRun:
         properties = schema["properties"]
-        if "status" in properties:
+        if "tickets" in properties:
+            phase, answer = "implement", self.spec
+        elif "status" in properties:
             phase, answer = "implement", self.implement
         elif "critical" in properties:
             phase, answer = "review", self.review
         else:
             phase, answer = "fix", self.fix
-        self.sessions.append(Session(phase, prompt, cwd, model, log_path, schema))
+        self.sessions.append(
+            Session(phase, prompt, cwd, model, log_path, schema, agents or {}, system_prompt)
+        )
         if self.clock:
             self.clock.now += self.minutes_per_session * 60
         return answer
@@ -274,6 +313,8 @@ class Session:
     model: str
     log_path: Path
     schema: dict[str, Any]
+    agents: dict[str, dict[str, str]] = field(default_factory=dict)
+    system_prompt: str = ""
 
 
 class FakeClock:

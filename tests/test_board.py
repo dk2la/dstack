@@ -15,6 +15,7 @@ from dstack.board import Board
 from dstack.config import Config
 from dstack.github import Issue
 from dstack.pipeline import Outcome
+from dstack.tasks import Task
 from dstack.ui import UiServer
 from dstack.watcher import Watcher
 from dstack.workspace import branch_name
@@ -286,12 +287,12 @@ def test_a_watcher_pass_refreshes_the_board_through_its_hook(page: Page, tmp_pat
     page.github.add(OTHER, make_issue(3, author="stranger"))
     released = threading.Event()
 
-    def run_issue(repo: str, issue: Issue) -> Outcome:
+    def run_task(repo: str, task: Task) -> Outcome:
         released.wait(timeout=10)
-        return Outcome(repo, issue, "done", "ok", tmp_path / "log")
+        return Outcome(repo, task.issue, "done", "ok", tmp_path / "log")
 
     watcher = Watcher(
-        config, page.github, FakeWorkspace(tmp_path), FakeAgent(), run_issue, FakeNotifier(),
+        config, page.github, FakeWorkspace(tmp_path), FakeAgent(), run_task, FakeNotifier(),
         on_pass_end=page.board.refresh,
     )  # fmt: skip
 

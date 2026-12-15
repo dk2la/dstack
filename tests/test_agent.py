@@ -178,3 +178,73 @@ def test_an_allowed_rate_limit_event_is_not_a_usage_limit(fake_claude, tmp_path:
 
     assert run.ok
     assert run.usage_limit_resets_at is None
+
+
+LOGS = Path(__file__).parent / "fixtures" / "logs"
+
+
+def replay(fake_claude, log: Path):
+    return fake_claude(f"sys.stdout.write(open({str(log)!r}).read())")
+
+
+def test_a_spec_session_is_read_from_its_last_structured_result(fake_claude, tmp_path: Path):
+    agent = replay(fake_claude, LOGS / "spec-run.log")
+
+    run = agent.run("spec", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.ok
+    assert run.output["status"] == "done"
+    assert [t["merged"] for t in run.output["tickets"]] == [True, True, True, True]
+
+
+def test_results_without_structured_output_after_the_last_one_are_ignored(
+    fake_claude, tmp_path: Path
+):
+    agent = replay(fake_claude, LOGS / "parallel-background.log")
+
+    run = agent.run("spec", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.ok
+    assert run.output == {"phase": "final", "completed": 4}
+
+
+def test_an_error_after_the_last_structured_result_is_still_an_error(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        result_line(structured_output={"status": "in_progress"})
+        + "\n"
+        + "print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'result': 'overloaded'}))"
+    )
+
+    run = agent.run("spec", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert not run.ok
+    assert "overloaded" in run.error
+
+
+def test_passes_subagent_types_and_tracker_rules_when_given(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,"
+        " 'structured_output': {'argv': sys.argv[1:]}}))"
+    )
+    agents = {"ticket-implementer": {"description": "d", "prompt": "p", "model": "claude-haiku-5"}}
+
+    run = agent.run(
+        "spec", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "l",
+        agents=agents, system_prompt="tracker rules",
+    )  # fmt: skip
+
+    argv = run.output["argv"]
+    assert json.loads(argv[argv.index("--agents") + 1]) == agents
+    assert argv[argv.index("--append-system-prompt") + 1] == "tracker rules"
+
+
+def test_passes_no_subagent_types_or_extra_rules_by_default(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,"
+        " 'structured_output': {'argv': sys.argv[1:]}}))"
+    )
+
+    run = agent.run("p", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "l")
+
+    assert "--agents" not in run.output["argv"]
+    assert "--append-system-prompt" not in run.output["argv"]

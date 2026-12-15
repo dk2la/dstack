@@ -26,8 +26,9 @@ class Config:
     integration_branch: str = "develop"
     release_branch: str = "master"
     implement_skill: str = "mattpocock-skills:implement"
+    implement_spec_skill: str = "mattpocock-skills:implement-spec"
     review_skill: str = "mattpocock-skills:code-review"
-    model: str = DEFAULT_MODEL  # the main session: implements a single issue
+    model: str = DEFAULT_MODEL  # the main session: implements a single issue or a spec
     implement_model: str = DEFAULT_MODEL  # subagents that build a spec's tickets
     review_model: str = DEFAULT_MODEL  # the review inside implementation and the PR review
     fix_model: str = DEFAULT_MODEL  # every fix session
