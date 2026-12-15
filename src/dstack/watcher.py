@@ -309,9 +309,12 @@ class Watcher:
         spec's tickets carry the label along with the spec, so they are covered too."""
         for issue in self.github.list_issues(repo, IN_PROGRESS):
             self.github.set_state(repo, issue.number, FAILED)
+            # A ticket is retried through its spec, like `queued_tasks` reads it.
+            spec = self.github.parent(repo, issue.number)
+            where = f"to spec #{spec.number} " if spec is not None and spec.state == "open" else ""
             self.github.comment(
                 repo, issue.number,
                 "The dstack watcher was interrupted while working on this issue. "
-                "Re-add `ready-for-agent` to retry.",
+                f"Re-add `ready-for-agent` {where}to retry.",
             )  # fmt: skip
             self.notifier.line(f"{repo}#{issue.number}: was left in progress, marked {FAILED}")

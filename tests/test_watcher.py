@@ -141,6 +141,19 @@ def test_stale_in_progress_issues_become_failed_at_start(world: World):
     assert world.agent.sessions == []
 
 
+def test_recovery_points_a_specs_tickets_at_the_spec(world: World):
+    world.github.add(DEMO, make_issue(6, labels=("agent-in-progress",)))
+    world.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    world.github.link(DEMO, 6, 7)
+
+    world.watcher.run(once=True)
+
+    assert world.github.labels(7) == ("agent-failed",)
+    ticket = world.github.comments[7][-1]
+    assert "Re-add `ready-for-agent` to spec #6 to retry" in ticket
+    assert "Re-add `ready-for-agent` to retry" in world.github.comments[6][-1]
+
+
 def test_recovery_happens_once_not_on_every_pass(world: World):
     world.watcher.run(once=True)
     world.github.add(DEMO, make_issue(3, labels=("agent-in-progress",)))
