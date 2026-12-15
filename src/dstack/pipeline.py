@@ -14,7 +14,6 @@ review follows the fix.
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,6 +24,7 @@ from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.pause import format_reset
+from dstack.spec_progress import MERGE_PREFIX, TICKET_PREFIX, reported_tickets
 from dstack.tasks import Task
 from dstack.workspace import SpecBranch, branch_name, spec_branch_name
 
@@ -46,10 +46,8 @@ IMPLEMENT_SCHEMA: dict[str, Any] = {
 SPEC_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        **IMPLEMENT_SCHEMA["properties"],
         "status": {"type": "string", "enum": ["in_progress", "done", "failed", "needs_info"]},
-        "summary": {"type": "string"},
-        "questions": {"type": "string"},
-        "decisions": {"type": "array", "items": {"type": "string"}},
         "tickets": {
             "type": "array",
             "items": {
@@ -63,7 +61,7 @@ SPEC_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["status", "summary", "questions", "decisions", "tickets"],
+    "required": [*IMPLEMENT_SCHEMA["required"], "tickets"],
 }
 # The PR review. Critical: a bug, broken tests, an unmet requirement, a security
 # problem or data loss. Only critical findings block the merge.
@@ -114,8 +112,6 @@ class WorkspacePort(Protocol):
     def remove_worktree(
         self, repo: str, worktree: Path, branch: str, keep_branch: bool = False
     ) -> None: ...
-
-
     def open_spec_branch(self, repo: str, branch: str, base: str) -> SpecBranch: ...
 
 
@@ -171,14 +167,12 @@ class Pipeline:
         workspace: WorkspacePort,
         agent: AgentPort,
         runs_dir: Path,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.github = github
         self.workspace = workspace
         self.agent = agent
         self.runs_dir = runs_dir
-        self.clock = clock
 
     def run(self, repo: str, task: Task) -> Outcome:
         """Take one task from `ready-for-agent` to done, needs-info or failed.
@@ -258,9 +252,9 @@ class _Run:
         if self.task.is_spec:
             self._check_merged()
 
-        pr = self.open_pr(_pr_body(self.task, implemented))
-        self.review_and_fix(pr)
-        return self.merge(pr)
+        pr = self._open_pr(_pr_body(self.task, implemented))
+        self._review_and_fix(pr)
+        return self._merge(pr)
 
     def _issue_session(self) -> dict[str, Any]:
         """A single issue: one session with the implement skill on a fresh branch."""
@@ -301,17 +295,15 @@ class _Run:
 
     def _read_tickets(self, implemented: dict[str, Any]) -> None:
         """Which tickets the spec session merged into the spec branch."""
-        reported = implemented.get("tickets")
-        if not isinstance(reported, list):
+        tickets = reported_tickets(implemented)
+        if tickets is None:
             return
         self.reported = True
-        for entry in reported:
-            if not isinstance(entry, dict) or not isinstance(entry.get("number"), int):
-                continue
-            if entry.get("merged") is True:
-                self.landed.add(entry["number"])
-            elif entry.get("note"):
-                self.notes[entry["number"]] = str(entry["note"])
+        for number, (merged, note) in tickets.items():
+            if merged:
+                self.landed.add(number)
+            elif note:
+                self.notes[number] = note
 
     def _not_landed(self) -> list[int]:
         return [ticket.number for ticket in self.task.tickets if ticket.number not in self.landed]
@@ -327,9 +319,9 @@ class _Run:
         if missing:
             raise _Failed(f"tickets not merged into the spec branch: {self._listed(missing)}")
 
-    # The post-implementation stage: PR, PR review, critical-only fix, CI, merge.
-    # Each step is its own method so a spec run can drive the same steps.
-    def open_pr(self, body: str) -> PullRequest:
+    # The post-implementation stage, the same for a single issue and a spec: PR,
+    # PR review, critical-only fix, CI, merge.
+    def _open_pr(self, body: str) -> PullRequest:
         """Push the branch and open its pull request into the integration branch."""
         github, workspace = self.p.github, self.p.workspace
         assert self.worktree is not None
@@ -345,7 +337,7 @@ class _Run:
             github.edit_pr_body(self.repo, self.pr.number, body)
         return self.pr
 
-    def review_and_fix(self, pr: PullRequest) -> None:
+    def _review_and_fix(self, pr: PullRequest) -> None:
         """One fresh review of the PR, all its findings posted on it, and one fix session
         when any are critical. Raises when critical findings are left after the fix."""
         github, config = self.p.github, self.p.config
@@ -364,7 +356,7 @@ class _Run:
             )
             raise _Failed("critical review findings are left after the fix; see the pull request", pr)
 
-    def merge(self, pr: PullRequest) -> Outcome:
+    def _merge(self, pr: PullRequest) -> Outcome:
         """Wait for CI, merge when it is green or absent, and report."""
         github = self.p.github
         ci = github.wait_for_ci(self.repo, pr.number, CI_TIMEOUT_MINUTES * 60)
@@ -450,8 +442,8 @@ class _Run:
         elif self.task.is_spec:
             landed = [t.number for t in self.task.tickets if t.number in self.landed]
             lines.append(f"Landed on `{self.branch}`: {self._listed(landed) or 'none'}")
-            if self._not_landed():
-                lines.append(f"Not landed: {self._listed(self._not_landed())}")
+            if missing := self._not_landed():
+                lines.append(f"Not landed: {self._listed(missing)}")
             lines.append("")
         lines.append(f"Log: `{self.log_path}`")
         if pr is not None:
@@ -494,10 +486,18 @@ f"Commits so far could not be pushed; they are kept on branch "
 
     # -- helpers ------------------------------------------------------------
     def _session(
-        self, prompt: str, schema: dict[str, Any], model: str, **extra: Any
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        model: str,
+        agents: dict[str, dict[str, str]] | None = None,
+        system_prompt: str = "",
     ) -> AgentRun:
         assert self.worktree is not None
-        run = self.p.agent.run(prompt, self.worktree, schema, model, self.log_path, **extra)
+        run = self.p.agent.run(
+            prompt, self.worktree, schema, model, self.log_path,
+            agents=agents, system_prompt=system_prompt,
+        )  # fmt: skip
         if run.usage_limit_resets_at is not None:
             resets = run.usage_limit_resets_at
             raise _Failed(
@@ -528,17 +528,17 @@ f"Commits so far could not be pushed; they are kept on branch "
     def _issue_text(self) -> str:
         """The issue, or the spec and every ticket, each with its allowlisted discussion."""
         if self._text is None:
-            parts = [self._one_issue_text(self.issue, "#")]
-            parts += [self._one_issue_text(ticket, "## Ticket") for ticket in self.task.tickets]
+            parts = [self._one_issue_text(self.issue, f"# {self.issue.title} (#{self.issue.number})")]
+            parts += [
+                self._one_issue_text(ticket, f"## Ticket #{ticket.number}: {ticket.title}")
+                for ticket in self.task.tickets
+            ]
             self._text = "\n\n".join(parts)
         return self._text
 
     def _one_issue_text(self, issue: Issue, heading: str) -> str:
-        if heading == "#":
-            text = f"# {issue.title} (#{issue.number})"
-        else:
-            text = f"{heading} #{issue.number}: {issue.title}"
-        text += f"\n\n{issue.body.strip() or '(no description)'}"
+        """The issue under `heading`, with its allowlisted discussion."""
+        text = f"{heading}\n\n{issue.body.strip() or '(no description)'}"
         comments = self._allowed_comments(issue)
         if comments:
             text += f"\n\n### Discussion on #{issue.number}\n"
@@ -593,8 +593,8 @@ You are running unattended; nobody can answer questions during this session.
 - In `tickets`, report every ticket with whether it was merged into `{self.branch}`, and a short `note` for one that was not.
 
 Subagents, roles and models (dstack sets these; follow them exactly):
-- Every implementer subagent: Agent tool with subagent_type "ticket-implementer", run_in_background true, isolation "worktree", and a description that starts with "Ticket #<number>: ".
-- Every merger subagent: subagent_type "ticket-merger", description starting with "Merge #<number>: ".
+- Every implementer subagent: Agent tool with subagent_type "ticket-implementer", run_in_background true, isolation "worktree", and a description that starts with "{TICKET_PREFIX}<number>: ".
+- Every merger subagent: subagent_type "ticket-merger", description starting with "{MERGE_PREFIX}<number>: ".
 - When the code-review skill launches its reviewer subagents: subagent_type "spec-reviewer", description starting with "Review: ".
 - The one subagent that fixes the review findings: subagent_type "spec-fixer", description starting with "Fix: ".
 Do not pass a `model` parameter to the Agent tool; the subagent types carry their models.

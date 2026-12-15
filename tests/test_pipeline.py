@@ -35,9 +35,7 @@ class World:
         config = Config()
         for role, model in models.items():  # e.g. review_model="claude-sonnet-5"
             setattr(config, role, model)
-        self.pipeline = Pipeline(
-            config, self.github, self.workspace, self.agent, self.runs, clock=self.clock
-        )
+        self.pipeline = Pipeline(config, self.github, self.workspace, self.agent, self.runs)
 
     def run(self):
         return self.pipeline.run(REPO, Task(self.issue))
