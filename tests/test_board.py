@@ -580,6 +580,23 @@ def test_a_failed_specs_pull_request_carries_its_progress(page: Page):
     assert card["note"] == "left open by the failed run of #6"
 
 
+def test_a_failed_spec_without_a_pull_request_is_one_card_with_its_progress(page: Page):
+    page.spec(DEMO, "agent-failed", 6, 7, 8, 9, 10)
+    page.log(DEMO, 6, "spec-run", lines=700)
+    page.github.add(DEMO, make_issue(2, labels=("needs-info",)))
+    release = page.open_release(DEMO, 1, "2026-01-01T00:00:00Z")
+
+    board = page.refreshed()
+
+    assert kinds(board["columns"]["needs_you"]) == [
+        ("pull_request", DEMO, release.number), ("issue", DEMO, 6), ("issue", DEMO, 2),
+    ]  # fmt: skip
+    card = board["columns"]["needs_you"][1]
+    assert (card["tickets"], card["merged"], card["pr_url"]) == (4, 2, None)
+    assert card["note"] == "the run of #6 failed"
+    assert all(cards(board["columns"][name]) == [] for name in ("queued", "working", "done"))
+
+
 def test_a_single_issue_card_has_no_ticket_count(page: Page):
     page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
     page.log(DEMO, 1, "implement-review")

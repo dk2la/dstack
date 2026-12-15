@@ -39,7 +39,7 @@ The page is a board with four columns across every watched repo:
 - **Working**: every open `agent-in-progress` issue.
 - **Needs you**: everything waiting on your decision, in this order across all repos:
   1. open release pull requests (integration branch into release branch), the one whose body lists the most `Closes #N` issues first, then the oldest;
-  2. pull requests left open by failed runs, that is, from the branches of open `agent-failed` issues;
+  2. pull requests left open by failed runs, that is, from the branches of open `agent-failed` issues, and failed specs whose run left no pull request open;
   3. open `needs-info` issues.
 - **Done**: every open `agent-done` issue. It leaves the column when its release is merged and the issue closes.
 
@@ -60,7 +60,7 @@ A run that is still going is followed live: the panel reads the log again every 
 
 A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the diagram that could be read; a stage that never reported a result in a run that is over is shown as failed. Close the panel (the button, Esc or a click outside it) to return to the board where you left it. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly.
 
-**History**, next to **Board** in the header, lists every run found in `runs/`, newest first: how it ended (done, needs info, failed, running or unknown), its repo and issue, and when it started. It is built from the log files alone, so it includes runs of issues that are now closed and runs made before the page existed. Each attempt at an issue is its own entry and opens the same panel with its own diagram. When an issue was tried more than once, the panel has a picker for its attempts; a card opens the latest. The Project filter applies to History too. A failed run that left no pull request is on no column of the board, so History is where to find it.
+**History**, next to **Board** in the header, lists every run found in `runs/`, newest first: how it ended (done, needs info, failed, running or unknown), its repo and issue, and when it started. It is built from the log files alone, so it includes runs of issues that are now closed and runs made before the page existed. Each attempt at an issue is its own entry and opens the same panel with its own diagram. When an issue was tried more than once, the panel has a picker for its attempts; a card opens the latest. The Project filter applies to History too. A failed single issue whose run left no pull request is on no column of the board, so History is where to find it.
 
 | Data | Source | Refresh |
 |---|---|---|

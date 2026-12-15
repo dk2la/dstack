@@ -174,6 +174,10 @@ class Board:
                 order = (Group.FAILED_RUN, pr.created_at, pr.number)
                 run = run_of(task.issue)
                 needs_you.append(_pr_card(repo, pr, note, order, run=run, spec=spec_of(task)))
+            elif task.is_spec:
+                # A failed spec is still one card, with how far its run got.
+                order = (Group.FAILED_RUN, task.issue.created_at, task.number)
+                needs_you.append(card(task, note=f"the run of #{task.number} failed", order=order))
         needs_you += [
             card(task, pr=own_pr(task.issue), order=(Group.QUESTION, task.issue.created_at))
             for task in tasks(NEEDS_INFO)
