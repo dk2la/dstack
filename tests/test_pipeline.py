@@ -232,6 +232,27 @@ def test_a_failed_review_session_fails_the_run_and_leaves_the_pr_open(world: Wor
     assert "review crashed" in world.github.comments[7][-1]
 
 
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"review": AgentRun(ok=False, error="review crashed")},
+        {"review": AgentRun(ok=False, error="limit", usage_limit_resets_at=1800003600.0)},
+        {"review": AgentRun(ok=True, output={"critical": "none"})},
+        {"review": findings(critical=["bug"]), "fix": AgentRun(ok=False, error="fix crashed")},
+    ],
+)
+def test_a_review_or_fix_that_goes_wrong_links_the_open_pr(world: World, answers):
+    for phase, answer in answers.items():
+        setattr(world.agent, phase, answer)
+
+    outcome = world.run()
+
+    pr = world.github.pr(BRANCH)
+    assert outcome.status == "failed"
+    assert outcome.pr_url == pr.url
+    assert f"Pull request (left open): {pr.url}" in world.github.comments[7][-1]
+
+
 def test_a_review_that_returns_no_findings_lists_fails_the_run(world: World):
     world.agent.review = AgentRun(ok=True, output={"critical": "none"})
 

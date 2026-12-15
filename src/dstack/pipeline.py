@@ -415,6 +415,7 @@ class _Run:
     def fail(self, reason: str, pr: PullRequest | None) -> Outcome:
         """Save what there is, label the issue and say why. Never raises."""
         github, workspace, number = self.p.github, self.p.workspace, self.issue.number
+        pr = pr or self.pr  # a session failing after the PR was opened leaves it open
         pushed = False
         if self.worktree is not None:
             try:
