@@ -899,3 +899,29 @@ def test_a_failed_spec_says_a_rerun_continues_from_the_spec_branch(spec: SpecWor
         f"Re-add `ready-for-agent` to the spec to continue on `{SPEC_BRANCH}`: "
         "the tickets that landed are kept and only the others are redone."
     ) in comment
+
+
+def test_a_crashed_spec_session_does_not_claim_nothing_landed(spec: SpecWorld):
+    spec.agent.spec = AgentRun(ok=False, error="the session ended without a result")
+
+    spec.run()
+
+    comment = spec.github.comments[6][-1]
+    assert f"Landed on `{SPEC_BRANCH}`: unknown" in comment
+    assert "none" not in comment
+    assert "Not landed" not in comment
+
+
+def test_a_rerun_after_a_crashed_spec_session_asks_the_session_to_check_the_branch(
+    spec: SpecWorld,
+):
+    spec.agent.spec = AgentRun(ok=False, error="the session ended without a result")
+    spec.run()
+    spec.agent.spec = spec_done(7, 8, 9)
+
+    spec.run()
+
+    prompt = spec.agent.sessions[-2].prompt
+    assert f"`{SPEC_BRANCH}` already exists" in prompt
+    assert "check its history" in prompt
+    assert "Tickets already merged into it" not in prompt

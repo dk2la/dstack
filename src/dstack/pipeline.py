@@ -84,6 +84,9 @@ FIX_SCHEMA: dict[str, Any] = {
 # Agent sessions have no time limit; waiting for CI is the only wait that gives up.
 CI_TIMEOUT_MINUTES = 30
 
+# What a spec's failure comment lists as landed when the session reported no tickets.
+_UNKNOWN = "unknown"
+
 RELEASE_HEADER = (
     "Rolling release maintained by dstack. Merging it is your call; "
     "the watcher never does.\n\n## Included issues\n"
@@ -219,6 +222,9 @@ class _Run:
         # A spec's tickets merged into the spec branch, and why others were not.
         self.landed: set[int] = set()
         self.notes: dict[int, str] = {}
+        # Whether the spec session reported its tickets; when it did not (it crashed
+        # or hit the usage limit), which tickets landed is not known.
+        self.reported = False
         # On a rerun that continues an earlier run's spec branch: the tickets that
         # run left on it, or None when they are not known.
         self.kept: set[int] | None = None
@@ -283,6 +289,8 @@ class _Run:
         tickets = {ticket.number for ticket in self.task.tickets}
         for _, body in reversed(self._allowed_comments(self.issue)):
             found = line.search(body)
+            if found and found.group(1).startswith(_UNKNOWN):
+                return None
             if found:
                 return {int(n) for n in re.findall(r"#(\d+)", found.group(1))} & tickets
         return None
@@ -292,6 +300,7 @@ class _Run:
         reported = implemented.get("tickets")
         if not isinstance(reported, list):
             return
+        self.reported = True
         for entry in reported:
             if not isinstance(entry, dict) or not isinstance(entry.get("number"), int):
                 continue
@@ -423,7 +432,13 @@ class _Run:
                 pass
             self.pr = self.pr or pr
         lines = [f"The agent run failed: {reason}", ""]
-        if self.task.is_spec:
+        if self.task.is_spec and not self.reported:
+            lines += [
+                f"Landed on `{self.branch}`: {_UNKNOWN}, the session ended without reporting "
+                "its tickets; a rerun checks the branch history.",
+                "",
+            ]
+        elif self.task.is_spec:
             landed = [t.number for t in self.task.tickets if t.number in self.landed]
             lines.append(f"Landed on `{self.branch}`: {self._listed(landed) or 'none'}")
             if self._not_landed():
