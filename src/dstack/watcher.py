@@ -14,6 +14,7 @@ from typing import Protocol
 
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, READY, Issue
+from dstack.pause import clear_pause, format_reset, read_pause, write_pause
 from dstack.pipeline import Outcome
 
 _BLOCKED_BY = re.compile(r"blocked by[\s:*_]*(?:issues?\s+)?((?:#\d+(?:\s*(?:,|and)\s*)*)+)", re.IGNORECASE)
@@ -156,7 +157,12 @@ class Watcher:
         tasks_per_repo: int = 1,
         sleep: Callable[[float], None] = time.sleep,
         on_pass_end: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.time,
+        pause_file: Path | None = None,
     ) -> None:
+        """`clock` is wall-clock time in seconds since the epoch: usage limits reset
+        at a time of day. `pause_file` keeps a pause across restarts and shows it to
+        `dstack status`."""
         self.config = config
         self.github = github
         self.workspace = workspace
@@ -169,6 +175,12 @@ class Watcher:
         self._tasks: dict[str, list[threading.Thread]] = {}
         self._recovered: set[str] = set()
         self._cleared = False
+        self.clock = clock
+        self.pause_file = pause_file
+        self._pause_lock = threading.Lock()
+        self._paused_until = read_pause(pause_file) if pause_file is not None else None
+        if self._paused_until is not None and self.clock() < self._paused_until:
+            self.notifier.line(self._pause_note(self._paused_until))
 
     def run(self, once: bool = False) -> None:
         """Poll until interrupted; with `once`, do one pass and finish its tasks."""
@@ -193,6 +205,8 @@ class Watcher:
             self.workspace.clear_worktrees()
             self._cleared = True
         for repo in self.config.repos:
+            if self._paused():
+                break
             try:
                 self._poll_repo(repo)
             except Exception as error:  # noqa: BLE001 - usually the network; keep watching
@@ -236,9 +250,42 @@ class Watcher:
             self.notifier.line(f"{repo}#{issue.number}: run crashed: {error}")
             return
         self.notifier.outcome(outcome)
+        if outcome.paused_until is not None:
+            self._pause(outcome.paused_until)
         if not outcome.label_set:
             # GitHub was unreachable; recovery relabels the issue on a later pass.
             self._recovered.discard(repo)
+
+    def _pause(self, until: float) -> None:
+        """Start nothing in any repo until `until`, the usage window's reset."""
+        with self._pause_lock:
+            if self._paused_until is not None and self._paused_until >= until:
+                return
+            self._paused_until = until
+            if self.pause_file is not None:
+                write_pause(self.pause_file, until)
+        self.notifier.line(self._pause_note(until))
+
+    def _paused(self) -> bool:
+        """Whether the watcher is waiting for the usage window; ends the pause once it reset."""
+        with self._pause_lock:
+            until = self._paused_until
+            if until is None:
+                return False
+            if self.clock() < until:
+                return True
+            self._paused_until = None
+            if self.pause_file is not None:
+                clear_pause(self.pause_file)
+        self.notifier.line("the subscription usage window has reset: resuming")
+        return False
+
+    @staticmethod
+    def _pause_note(until: float) -> str:
+        return (
+            f"subscription usage limit hit: paused until {format_reset(until)}; "
+            "no repo starts a task until then"
+        )
 
     def _recover(self, repo: str) -> None:
         """Issues left `agent-in-progress` by an interrupted watcher become failed."""

@@ -341,3 +341,30 @@ def test_watch_without_ui_starts_no_server(tmp_path: Path, monkeypatch: pytest.M
     assert watcher.runs == [False]
     assert opened == []
     assert notifier.lines == [f"watching {DEMO} (every 60s)"]
+
+
+def test_status_says_the_watcher_is_paused_and_until_when(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    pause_file = tmp_path / "paused-until"
+    pause_file.write_text("1800003600\n")
+
+    report = status_report(
+        Config(repos=[DEMO]), FakeGitHub(), pause_file=pause_file, clock=lambda: 1800000000
+    )
+
+    assert "paused until 2027-01-15 09:00 UTC" in report
+    assert "usage limit" in report
+
+
+def test_status_says_nothing_of_a_pause_that_has_ended(tmp_path: Path):
+    pause_file = tmp_path / "paused-until"
+    pause_file.write_text("1800003600\n")
+
+    report = status_report(
+        Config(repos=[DEMO]), FakeGitHub(), pause_file=pause_file, clock=lambda: 1800003600
+    )
+
+    assert "paused" not in report
