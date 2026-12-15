@@ -708,7 +708,7 @@ def test_a_turn_that_ends_while_sub_agents_work_does_not_end_them_or_the_session
 
 
 def test_the_session_ends_with_its_last_turn():
-    done = {"type": "system", "subtype": "task_notification", "session_id": "s",
+    done: dict[str, object] = {"type": "system", "subtype": "task_notification", "session_id": "s",
             "tool_use_id": "t1", "status": "completed"}
     log = background_ticket("t1", 7) + events(
         session_result("s", {"status": "in_progress"}),
