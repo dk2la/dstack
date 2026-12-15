@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -19,6 +20,7 @@ from dstack.board import Board
 from dstack.config import Config, ConfigError
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, GitHubReader, Issue
 from dstack.notify import Notifier
+from dstack.pause import format_reset, read_pause
 from dstack.pipeline import Pipeline
 from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
 from dstack.watcher import (
@@ -33,6 +35,7 @@ from dstack.watcher import (
 from dstack.workspace import Workspace, WorkspaceError
 
 RECENT_RESULTS = 5
+PAUSE_FILE = "paused-until"  # in the state directory, next to the watcher lock
 
 
 class SetupGitHub(Protocol):
@@ -107,10 +110,27 @@ def add_repo_command(
         return 1
 
 
-def status_report(config: Config, github: GitHubReader) -> str:
+def status_report(
+    config: Config,
+    github: GitHubReader,
+    *,
+    pause_file: Path | None = None,
+    clock: Callable[[], float] = time.time,
+) -> str:
+    """Each repo's queue, running task and recent results.
+
+    Opens with the watcher's pause, if `pause_file` records one that has not ended.
+    """
     if not config.repos:
         return "No repos registered. Add one with: dstack add owner/repo"
     lines: list[str] = []
+    paused_until = read_pause(pause_file) if pause_file is not None else None
+    if paused_until is not None and clock() < paused_until:
+        lines += [
+            f"Watcher paused until {format_reset(paused_until)}: the subscription usage "
+            "limit was hit; no repo starts a task until then",
+            "",
+        ]
     for repo in config.repos:
         lines.append(repo)
         try:
@@ -223,7 +243,7 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
     board = Board(config, github, runs_dir) if ui_port is not None else None
     watcher = Watcher(
         config, github, workspace, agent, pipeline.run, notifier,
-        on_pass_end=board.refresh if board else None,
+        on_pass_end=board.refresh if board else None, pause_file=home / PAUSE_FILE,
     )  # fmt: skip
 
     def interrupt(*_: object) -> None:
@@ -302,7 +322,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.command == "watch":
             code = watch_command(args.once, args.ui_port)
         else:
-            print(status_report(cfg.load_config(cfg.config_path()), GitHub()))
+            config = cfg.load_config(cfg.config_path())
+            pause_file = cfg.state_dir() / PAUSE_FILE
+            print(status_report(config, GitHub(), pause_file=pause_file))
             code = 0
     except ConfigError as error:
         print(f"error: {error}", file=sys.stderr)

@@ -1,4 +1,5 @@
 import io
+import time
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +12,9 @@ from dstack.notify import Notifier, outcome_line
 from dstack.pipeline import Outcome, Pipeline
 from dstack.watcher import AlreadyRunning, Watcher, watcher_lock
 
-from .fakes import FakeAgent, FakeGitHub, FakeNotifier, FakeWorkspace, make_issue
+from dstack.agent import AgentRun
+
+from .fakes import FakeAgent, FakeClock, FakeGitHub, FakeNotifier, FakeWorkspace, done, make_issue
 
 DEMO, OTHER = "dk2la/demo", "dk2la/other"
 
@@ -27,6 +30,8 @@ class World:
             self.config, self.github, self.workspace, self.agent, tmp_path / "runs"
         )
         self.naps: list[float] = []
+        self.clock = FakeClock()
+        self.pause_file = tmp_path / "home" / "paused-until"
         self.watcher = self.build(self.pipeline.run)
 
     def build(self, run_issue, on_sleep=None, on_pass_end=None) -> Watcher:
@@ -38,6 +43,7 @@ class World:
         return Watcher(
             self.config, self.github, self.workspace, self.agent, run_issue,
             self.notifier, sleep=nap, on_pass_end=on_pass_end,
+            clock=self.clock, pause_file=self.pause_file,
         )  # fmt: skip
 
 
@@ -282,3 +288,77 @@ def test_a_hook_that_raises_does_not_stop_the_watcher(world: World):
     assert world.naps == [60, 60]
     assert world.github.labels(1) == ("agent-done",)
     assert any("board fell over" in line for line in world.notifier.lines)
+
+
+def hit_the_usage_limit(world: World, resets_at: float) -> None:
+    world.agent.implement = AgentRun(
+        ok=False, error="the subscription usage limit was hit", usage_limit_resets_at=resets_at
+    )
+
+
+def test_a_usage_limit_pauses_every_repo_until_the_window_resets(tmp_path: Path):
+    world = World(tmp_path, [DEMO, OTHER])
+    world.github.add(DEMO, make_issue(1))
+    hit_the_usage_limit(world, resets_at=3600)
+
+    world.watcher.run(once=True)
+    assert world.github.labels(1) == ("agent-failed",)
+
+    world.agent.implement = done()
+    world.github.add(DEMO, make_issue(2))
+    world.github.add(OTHER, make_issue(3))
+    world.clock.now = 3599
+    world.watcher.poll()
+    world.watcher.wait()
+
+    assert world.github.labels(2) == ("ready-for-agent",)
+    assert world.github.labels(3, OTHER) == ("ready-for-agent",)
+    assert len(world.agent.sessions) == 1
+
+
+def test_after_the_reset_the_watcher_starts_the_next_tasks_in_new_sessions(tmp_path: Path):
+    world = World(tmp_path, [DEMO, OTHER])
+    world.github.add(DEMO, make_issue(1))
+    hit_the_usage_limit(world, resets_at=3600)
+    world.watcher.run(once=True)
+
+    world.agent.implement = done()
+    world.github.add(DEMO, make_issue(2))
+    world.github.add(OTHER, make_issue(3))
+    world.clock.now = 3600
+    world.watcher.poll()
+    world.watcher.wait()
+
+    assert world.github.labels(2) == ("agent-done",)
+    assert world.github.labels(3, OTHER) == ("agent-done",)
+    assert len(world.agent.sessions) == 3
+    assert any("resuming" in line for line in world.notifier.lines)
+
+
+def test_the_watcher_says_it_is_paused_and_until_when(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    world.github.add(DEMO, make_issue(1))
+    hit_the_usage_limit(world, resets_at=1800003600)
+
+    world.watcher.run(once=True)
+
+    assert any(
+        "paused until 2027-01-15 09:00 UTC" in line and "usage limit" in line
+        for line in world.notifier.lines
+    )
+
+
+def test_a_restarted_watcher_stays_paused(world: World):
+    world.github.add(DEMO, make_issue(1))
+    hit_the_usage_limit(world, resets_at=3600)
+    world.watcher.run(once=True)
+
+    world.agent.implement = done()
+    world.github.add(DEMO, make_issue(2))
+    restarted = world.build(world.pipeline.run)
+    restarted.run(once=True)
+
+    assert world.github.labels(2) == ("ready-for-agent",)
