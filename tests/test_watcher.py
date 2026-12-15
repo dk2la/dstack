@@ -282,3 +282,37 @@ def test_a_hook_that_raises_does_not_stop_the_watcher(world: World):
     assert world.naps == [60, 60]
     assert world.github.labels(1) == ("agent-done",)
     assert any("board fell over" in line for line in world.notifier.lines)
+
+
+def test_a_ticket_of_a_spec_is_never_started_on_its_own(world: World):
+    world.github.add(DEMO, make_issue(1, labels=()))
+    world.github.add(DEMO, make_issue(2))
+    world.github.link(DEMO, 1, 2)
+
+    world.watcher.run(once=True)
+
+    assert world.github.labels(2) == ("ready-for-agent",)
+    assert world.agent.sessions == []
+
+
+def test_an_eligible_spec_stays_queued_until_spec_runs_land(world: World):
+    world.github.add(DEMO, make_issue(1))
+    world.github.add(DEMO, make_issue(2, labels=()))
+    world.github.link(DEMO, 1, 2)
+    world.github.add(DEMO, make_issue(3))
+
+    world.watcher.run(once=True)
+
+    assert world.github.labels(1) == ("ready-for-agent",)
+    assert world.github.labels(2) == ()
+    assert world.github.labels(3) == ("agent-done",)
+
+
+def test_a_sub_issue_of_a_closed_parent_is_worked_as_a_single_issue(world: World):
+    world.github.add(DEMO, make_issue(1, labels=(), state="closed"))
+    world.github.add(DEMO, make_issue(2))
+    world.github.link(DEMO, 1, 2)
+
+    world.watcher.run(once=True)
+
+    assert world.github.labels(2) == ("agent-done",)

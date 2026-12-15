@@ -15,6 +15,7 @@ from typing import Protocol
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, READY, Issue
 from dstack.pipeline import Outcome
+from dstack.tasks import Task, queued_tasks
 
 _BLOCKED_BY = re.compile(r"blocked by[\s:*_]*(?:issues?\s+)?((?:#\d+(?:\s*(?:,|and)\s*)*)+)", re.IGNORECASE)
 
@@ -37,45 +38,57 @@ def is_allowed(issue: Issue, allowlist: Iterable[str]) -> bool:
     return issue.author.lower() in {name.lower() for name in allowlist}
 
 
+def strangers(task: Task, allowlist: Iterable[str]) -> list[Issue]:
+    """The task's issues whose authors are not on the allowlist: the spec's own first."""
+    allowed = list(allowlist)
+    return [issue for issue in (task.issue, *task.tickets) if not is_allowed(issue, allowed)]
+
+
 def open_blockers(issue: Issue, is_resolved: Callable[[int], bool]) -> Iterator[int]:
     """The issues named in the body's `Blocked by` lines that still block it, one at a time."""
     return (number for number in blockers(issue.body) if not is_resolved(number))
 
 
-def queue_note(issue: Issue, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
-    """Why a queued issue will not start yet, or "" when nothing holds it back.
+def queue_note(task: Task, allowlist: Iterable[str], is_resolved: Callable[[int], bool]) -> str:
+    """Why a queued task will not start yet, or "" when nothing holds it back.
 
-    An issue that will never start is not asked for its blockers.
+    A stranger on the spec or on any of its tickets holds back the whole spec.
+    A task that will never start is not asked for its blockers; only the spec's
+    own `Blocked by` lines gate it, those between its tickets are the session's.
     """
-    if not is_allowed(issue, allowlist):
-        return f"skipped: {issue.author} is not on the allowlist"
-    blocking = list(open_blockers(issue, is_resolved))
+    if found := strangers(task, allowlist):
+        names = [
+            issue.author if issue is task.issue else f"{issue.author} (ticket #{issue.number})"
+            for issue in found
+        ]
+        verb = "is" if len(names) == 1 else "are"
+        return f"skipped: {', '.join(names)} {verb} not on the allowlist"
+    blocking = list(open_blockers(task.issue, is_resolved))
     return "blocked by " + ", ".join(f"#{number}" for number in blocking) if blocking else ""
 
 
-def eligible_issues(
-    issues: Iterable[Issue],
+def eligible_tasks(
+    tasks: Iterable[Task],
     allowlist: Iterable[str],
     is_resolved: Callable[[int], bool],
     limit: int = 1,
-) -> list[Issue]:
-    """The issues to start now, oldest first, up to `limit`.
+) -> list[Task]:
+    """The tasks to start now, oldest first, up to `limit`.
 
     `is_resolved(n)` says whether issue #n no longer blocks others: it is
     closed or already `agent-done`.
     """
     allowed = list(allowlist)
-    picked: list[Issue] = []
-    for issue in oldest_first(issues):
+    picked: list[Task] = []
+    for task in sorted(tasks, key=lambda task: (task.issue.created_at, task.number)):
         if len(picked) >= limit:
             break
+        issue = task.issue
         if issue.state != "open" or READY not in issue.labels:
             continue
-        if not is_allowed(issue, allowed):
+        if queue_note(task, allowed, is_resolved):
             continue
-        if any(open_blockers(issue, is_resolved)):
-            continue
-        picked.append(issue)
+        picked.append(task)
     return picked
 
 
@@ -105,6 +118,8 @@ def watcher_lock(path: Path) -> Iterator[None]:
 class QueueGitHub(Protocol):
     def list_issues(self, repo: str, label: str, state: str = "open") -> list[Issue]: ...
     def get_issue(self, repo: str, number: int) -> Issue | None: ...
+    def sub_issues(self, repo: str, number: int) -> list[Issue]: ...
+    def parent(self, repo: str, number: int) -> Issue | None: ...
     def set_state(self, repo: str, number: int, label: str) -> None: ...
     def comment(self, repo: str, number: int, body: str) -> None: ...
 
@@ -219,9 +234,12 @@ class Watcher:
         free = self.tasks_per_repo - len(running)
         if free <= 0:
             return
-        ready = self.github.list_issues(repo, READY)
+        tasks = queued_tasks(self.github, repo, self.github.list_issues(repo, READY))
+        # Spec runs are not built yet: an eligible spec is shown as queued but not started.
+        singles = [task for task in tasks if not task.is_spec]
         resolved = resolver(self.github, repo)
-        for issue in eligible_issues(ready, self.config.allowlist, resolved, limit=free):
+        for task in eligible_tasks(singles, self.config.allowlist, resolved, limit=free):
+            issue = task.issue
             self.notifier.line(f"{repo}#{issue.number} {issue.title}: starting")
             thread = threading.Thread(
                 target=self._task, args=(repo, issue), name=f"{repo}#{issue.number}", daemon=True

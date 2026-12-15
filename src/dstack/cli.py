@@ -20,6 +20,7 @@ from dstack.config import Config, ConfigError
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, READY, GitHub, GitHubError, GitHubReader, Issue
 from dstack.notify import Notifier
 from dstack.pipeline import Pipeline
+from dstack.tasks import queued_tasks
 from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
 from dstack.watcher import (
     AlreadyRunning,
@@ -122,7 +123,7 @@ def status_report(config: Config, github: GitHubReader) -> str:
 
 
 def _repo_status(repo: str, allowlist: Sequence[str], github: GitHubReader) -> list[str]:
-    queue = oldest_first(github.list_issues(repo, READY))
+    queue = queued_tasks(github, repo, oldest_first(github.list_issues(repo, READY)))
     running = github.list_issues(repo, IN_PROGRESS)
     results = [
         (label, issue)
@@ -133,9 +134,12 @@ def _repo_status(repo: str, allowlist: Sequence[str], github: GitHubReader) -> l
 
     resolved = resolver(github, repo)
     lines = ["  Queue"]
-    for issue in queue:
-        note = queue_note(issue, allowlist, resolved)
-        lines.append(f"    #{issue.number} {issue.title}" + (f"  ({note})" if note else ""))
+    for task in queue:
+        note = queue_note(task, allowlist, resolved)
+        count = len(task.tickets)
+        kind = f"  [spec, {count} ticket{'' if count == 1 else 's'}]" if task.is_spec else ""
+        line = f"    #{task.number} {task.issue.title}{kind}"
+        lines.append(line + (f"  ({note})" if note else ""))
     if not queue:
         lines.append("    (empty)")
     lines.append("  Running")
