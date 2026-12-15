@@ -32,6 +32,75 @@ REVIEW_NODES = [
 ]
 REVIEW_ARROWS = [("review", "review-1")]
 
+# The spec run recorded on the e2e repo: tickets #7, #8, #9 built side by side, each
+# merged in turn, then #10, then the code review's two reviewers and the fixer.
+TDD = "mattpocock-skills:tdd"
+SPEC_RUN_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "agent", "Ticket #7: Add word_count", "done"),
+    ("implement-2", "agent", "Ticket #8: Add initials", "done"),
+    ("implement-3", "agent", "Ticket #9: Add reverse_words", "done"),
+    ("implement-4", "skill", TDD, "done"),
+    ("implement-5", "skill", TDD, "done"),
+    ("implement-6", "skill", TDD, "done"),
+    ("implement-7", "agent", "Merge #9: reverse_words into integration", "done"),
+    ("implement-8", "agent", "Merge #8: initials into integration", "done"),
+    ("implement-9", "agent", "Merge #7: word_count into integration", "done"),
+    ("implement-10", "agent", "Ticket #10: Add summarize", "done"),
+    ("implement-11", "skill", TDD, "done"),
+    ("implement-12", "agent", "Merge #10: summarize into integration", "done"),
+    ("implement-13", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-14", "agent", "Review: standards axis", "done"),
+    ("implement-15", "agent", "Review: spec axis", "done"),
+    ("implement-16", "agent", "Fix: code review findings", "done"),
+]
+SPEC_RUN_ARROWS = [
+    ("implement", "implement-1"),
+    ("implement", "implement-2"),
+    ("implement", "implement-3"),
+    ("implement-3", "implement-4"),
+    ("implement-1", "implement-5"),
+    ("implement-2", "implement-6"),
+    ("implement", "implement-7"),
+    ("implement", "implement-8"),
+    ("implement", "implement-9"),
+    ("implement", "implement-10"),
+    ("implement-10", "implement-11"),
+    ("implement", "implement-12"),
+    ("implement", "implement-13"),
+    ("implement-13", "implement-14"),
+    ("implement-13", "implement-15"),
+    ("implement-13", "implement-16"),
+]
+EARLY_RESULT_NODES = [
+    ("implement", "session", "implement", "done"),
+    ("implement-1", "agent", "Ticket #7: Add word_count", "done"),
+    ("implement-2", "agent", "Ticket #8: Add initials", "done"),
+    ("implement-3", "agent", "Ticket #9: Add reverse_words", "done"),
+    ("implement-4", "skill", TDD, "done"),
+    ("implement-5", "skill", TDD, "done"),
+    ("implement-6", "skill", TDD, "done"),
+    ("implement-7", "agent", "Merge #8: initials into integration", "done"),
+    ("implement-8", "agent", "Merge #9: reverse_words into integration", "done"),
+    ("implement-9", "agent", "Merge #7: word_count into integration", "done"),
+    ("implement-10", "agent", "Ticket #10: Add summarize", "done"),
+    ("implement-11", "skill", TDD, "done"),
+    ("implement-12", "agent", "Merge #10: summarize into integration", "done"),
+    ("implement-13", "skill", "mattpocock-skills:code-review", "done"),
+    ("implement-14", "agent", "Review: standards axis", "done"),
+    ("implement-15", "agent", "Review: spec axis", "done"),
+    ("implement-16", "agent", "Fix: unify text type guards", "done"),
+]
+EARLY_RESULT_ARROWS = [
+    ("implement", "implement-1"),
+    ("implement", "implement-2"),
+    ("implement", "implement-3"),
+    ("implement-2", "implement-4"),
+    ("implement-3", "implement-5"),
+    ("implement-1", "implement-6"),
+    *SPEC_RUN_ARROWS[6:],
+]
+
 
 def recorded(name: str) -> bytes:
     return (RECORDED / f"{name}.log").read_bytes()
@@ -217,6 +286,39 @@ CASES: list[tuple[str, bool, dict[str, str], list[Any], list[Any], str]] = [
         {"implement": "done", "review": "done", "fix": "skipped"},
         [*IMPLEMENT_NODES, *REVIEW_NODES, root("fix", "skipped")],
         [*IMPLEMENT_ARROWS, *REVIEW_ARROWS],
+        "done",
+    ),
+    (
+        # A real spec run: one session, ticket subagents in the background, several
+        # turns and so several result events, the last one the session's answer.
+        "spec-run",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*SPEC_RUN_NODES, root("review", "skipped"), root("fix", "skipped")],
+        SPEC_RUN_ARROWS,
+        "done",
+    ),
+    (
+        # The same kind of run whose only structured answer came at its first turn's end.
+        "spec-run-early-result",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [*EARLY_RESULT_NODES, root("review", "skipped"), root("fix", "skipped")],
+        EARLY_RESULT_ARROWS,
+        "failed",
+    ),
+    (
+        # Four background sub-agents; the session's turns end while they are at work.
+        "parallel-background",
+        False,
+        {"implement": "done", "review": "skipped", "fix": "skipped"},
+        [
+            root("implement", "done"),
+            *[(f"implement-{n}", "agent", f"Sleeper #{n}", "done") for n in range(1, 5)],
+            root("review", "skipped"),
+            root("fix", "skipped"),
+        ],
+        [("implement", f"implement-{n}") for n in range(1, 5)],
         "done",
     ),
     (
@@ -442,6 +544,82 @@ def test_a_call_logged_after_its_sessions_result_ended_with_the_session(live: bo
     )
 
     assert ("implement-1", "skill", "tdd", "done") in nodes(diagram)
+
+
+def first_lines(name: str, count: int) -> bytes:
+    """A recorded log as it stood while being written: its first `count` events."""
+    return b"".join(recorded(name).splitlines(keepends=True)[:count])
+
+
+def test_a_background_sub_agent_is_at_work_until_its_task_notification():
+    """A background sub-agent's call is answered at once ("Async agent launched"); it is
+    done only when the notification of its task arrives."""
+    # Tickets #7, #8, #9 have loaded their skill; none has handed back yet.
+    diagram = parse_log(first_lines("spec-run", 400), live=True)
+
+    assert stages(diagram)["implement"] == "running"
+    assert nodes(diagram) == [
+        root("implement", "running"),
+        ("implement-1", "agent", "Ticket #7: Add word_count", "running"),
+        ("implement-2", "agent", "Ticket #8: Add initials", "running"),
+        ("implement-3", "agent", "Ticket #9: Add reverse_words", "running"),
+        ("implement-4", "skill", TDD, "done"),
+        ("implement-5", "skill", TDD, "done"),
+        ("implement-6", "skill", TDD, "done"),
+        root("review", "pending"),
+        root("fix", "pending"),
+    ]
+
+
+def test_a_sub_agent_whose_task_did_not_complete_failed():
+    log = events(
+        call("t1", "Agent", {"description": "Ticket #7: x", "run_in_background": True}),
+        {"type": "system", "subtype": "task_started", "session_id": "s", "tool_use_id": "t1",
+         "task_type": "local_agent", "is_backgrounded": True},
+        {"type": "user", "session_id": "s",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Async agent launched"}]}},
+        {"type": "system", "subtype": "task_notification", "session_id": "s", "tool_use_id": "t1",
+         "status": "killed"},
+    )
+
+    assert nodes(parse_log(log, live=True))[1] == ("implement-1", "agent", "Ticket #7: x", "failed")
+
+
+def background_ticket(call_id: str, number: int) -> bytes:
+    return events(
+        call(call_id, "Agent", {"description": f"Ticket #{number}: x", "run_in_background": True}),
+        {"type": "system", "subtype": "task_started", "session_id": "s", "tool_use_id": call_id,
+         "task_type": "local_agent", "is_backgrounded": True},
+    ) + b"\n"
+
+
+def test_a_turn_that_ends_while_sub_agents_work_does_not_end_them_or_the_session():
+    """With background sub-agents a session ends one turn per notification: each turn has
+    its result event, and a new turn of the same session starts with another init event."""
+    turn_ended = events(session_result("s", {"status": "in_progress"})) + b"\n"
+    next_turn = events({"type": "system", "subtype": "init", "session_id": "s"}) + b"\n"
+    log = background_ticket("t1", 7) + turn_ended + next_turn
+
+    diagram = parse_log(log, live=True)
+
+    assert stages(diagram)["implement"] == "running"
+    assert nodes(diagram)[1] == ("implement-1", "agent", "Ticket #7: x", "running")
+
+
+def test_the_session_ends_with_its_last_turn():
+    done = {"type": "system", "subtype": "task_notification", "session_id": "s",
+            "tool_use_id": "t1", "status": "completed"}
+    log = background_ticket("t1", 7) + events(
+        session_result("s", {"status": "in_progress"}),
+        {"type": "system", "subtype": "init", "session_id": "s"},
+        done,
+        session_result("s", {"status": "done"}),
+    )
+
+    diagram = parse_log(log, live=True)
+
+    assert stages(diagram)["implement"] == "done"
+    assert nodes(diagram)[1] == ("implement-1", "agent", "Ticket #7: x", "done")
 
 
 IMPLEMENT_COMMANDS = {

@@ -96,6 +96,9 @@ class _Stage:
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
         self.agents: dict[str, Node] = {}  # the sub-agent each call started
+        # Sub-agents run in the background: their call is answered at once, and they are
+        # done only when their task's notification arrives.
+        self.background: set[str] = set()
         self.latest_skill: dict[str | None, Node] = {}  # per context
         self.active: Node | None = None  # the node that last received a command
 
@@ -137,12 +140,21 @@ class _Run:
             for block in _blocks(event):
                 if block.get("type") == "tool_result":
                     self._result(stage, block)
+        elif kind == "system":
+            self._task(stage, event)
         elif kind == "result":
+            # The end of a turn. A session that left sub-agents at work in the background
+            # starts another turn when one of them is done; its last turn ends it. What
+            # is still running when a session has ended is shown with the session's end.
             failed = bool(event.get("is_error")) or event.get("subtype") != "success"
-            self._end(stage, "failed" if failed else "done")
+            self._set(stage, "failed" if failed else "done")
             duration = event.get("duration_ms")
-            stage.duration_ms = duration if isinstance(duration, int) else None
-            stage.answer = event.get("structured_output")
+            if isinstance(duration, int) and not isinstance(duration, bool):
+                stage.duration_ms = (stage.duration_ms or 0) + duration  # the turns' time
+            # A session answers once per turn; the pipeline reads the last answer given.
+            answer = event.get("structured_output")
+            if isinstance(answer, dict):
+                stage.answer = answer
 
     def _follow_session(self, event: dict[str, Any]) -> None:
         """Open the next stage when `event` belongs to a session not seen before.
@@ -164,6 +176,8 @@ class _Run:
             new = session != self.session
         self.session = session or self.session
         if not new:
+            if started and self.stage is not None and self.stage.status in ("done", "failed"):
+                self._set(self.stage, "running")  # the session's next turn
             return
         self.session = session
         self.sessions_seen = min(self.sessions_seen + 1, len(self.stages) + 1)
@@ -205,18 +219,25 @@ class _Run:
     def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
         call_id = block.get("tool_use_id")
         node = stage.by_call.get(call_id) if isinstance(call_id, str) else None
-        if node is not None:
+        if node is not None and call_id not in stage.background:
             node["status"] = "failed" if block.get("is_error") else "done"
+
+    def _task(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """A sub-agent's task started or ended: what decides a background sub-agent's status."""
+        call_id = event.get("tool_use_id")
+        node = stage.agents.get(call_id) if isinstance(call_id, str) else None
+        if node is None or not isinstance(call_id, str):
+            return
+        subtype = event.get("subtype")
+        if subtype == "task_started" and event.get("is_backgrounded") is True:
+            stage.background.add(call_id)
+            node["status"] = "running"  # even if the launch was acknowledged first
+        elif subtype == "task_notification":
+            stage.background.add(call_id)  # its call's answer, if any is still to come, says less
+            node["status"] = "done" if event.get("status") == "completed" else "failed"
 
     def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
-
-    def _end(self, stage: _Stage, status: Status) -> None:
-        """The session is over: nothing in its stage is still running."""
-        self._set(stage, status)
-        for node in stage.nodes:
-            if node["status"] == "running":
-                node["status"] = status
 
     def diagram(self, live: bool) -> Diagram:
         """The run as read so far. What `live` decides is worked out for this diagram
@@ -225,9 +246,6 @@ class _Run:
         nodes: list[Node] = []
         active: dict[str, str] | None = None
         for stage in self.stages:
-            if stage.status in ("done", "failed"):
-                # A call logged after its session's result ended with the session.
-                self._end(stage, stage.status)
             status = stage.status
             if not live and status == "running":
                 status = "failed"  # interrupted
