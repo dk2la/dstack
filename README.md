@@ -133,7 +133,7 @@ issue-<n>-<slug> or spec/<n>-<slug> ──PR, merged by dstack──> develop �
 
 1. A worktree is opened in dstack's private clone: for a single issue on `issue-<n>-<slug>`, created from `develop`; for a spec on `spec/<n>-<slug>`, created from `develop`, or the existing branch when an earlier run of the spec left one.
 2. One Claude session implements the task, in auto mode, with no time limit:
-   - **A single issue**: the session uses the implement skill. When the change is done it reviews it once, with one reviewing sub-agent, and fixes what the review finds.
+   - **A single issue**: the session uses the implement skill. When the change is done it reviews it once, with one reviewing sub-agent on `review_model`, and one fixing sub-agent on `fix_model` fixes what the review finds.
    - **A spec**: the main session uses the implement-spec skill and reads the spec and every ticket. Its subagents build the unblocked tickets in parallel, each in its own worktree and branch, and merge them into the spec branch; a ticket starts as soon as the tickets it is blocked by have landed. dstack imposes no cap on how many run at once. Once every ticket is in, the session runs one code review of the whole spec (standards and spec) and one subagent fixes its findings.
 
    Either way the session decides open questions itself and lists those decisions; `needs-info` is only for a task where it is truly unclear what to do.
@@ -161,10 +161,10 @@ dstack never pushes or merges to `master`, and never touches your own checkouts.
 | `review_skill` | `"mattpocock-skills:code-review"` | Skill the pull request review session starts with |
 | `model` | `"claude-opus-5-5"` | Model of the main session, which implements a single issue or drives a spec |
 | `implement_model` | `"claude-opus-5-5"` | Model of the subagents that build a spec's tickets and merge them into the spec branch |
-| `review_model` | `"claude-opus-5-5"` | Model of the pull request review session, and of a spec's code review subagents inside implementation |
-| `fix_model` | `"claude-opus-5-5"` | Model of the session that fixes critical pull request findings, and of the subagent that fixes a spec's code review findings |
+| `review_model` | `"claude-opus-5-5"` | Model of the pull request review session, and of the review subagents inside implementation (a single issue's reviewer, a spec's code review subagents) |
+| `fix_model` | `"claude-opus-5-5"` | Model of the session that fixes critical pull request findings, and of the subagent that fixes the findings of the review inside implementation |
 
-A single issue's review inside implementation runs as a sub-agent of the implementing session, on `model`. Every session's log records the model each session and subagent actually ran on.
+The review inside implementation runs as sub-agents of the implementing session, on `review_model`, and its findings are fixed by a sub-agent on `fix_model`. Every session's log records the model each session and subagent actually ran on.
 
 Agent sessions have no time limit: a session that hangs shows in the UI by how long it has been running, and Ctrl-C on the watcher stops it. Waiting for CI gives up after 30 minutes, leaving the pull request open and the issue `agent-failed`.
 

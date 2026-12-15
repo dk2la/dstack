@@ -264,8 +264,12 @@ class _Run:
 
     def _issue_session(self) -> dict[str, Any]:
         """A single issue: one session with the implement skill on a fresh branch."""
+        config = self.p.config
         self.worktree = self.p.workspace.create_worktree(self.repo, self.branch, self.base)
-        return self._session(self._implement_prompt(), IMPLEMENT_SCHEMA, self.p.config.model).output
+        return self._session(
+            self._implement_prompt(), IMPLEMENT_SCHEMA, config.model,
+            agents=_issue_subagent_types(config),
+        ).output  # fmt: skip
 
     def _spec_session(self) -> dict[str, Any]:
         """A spec: one main session with implement-spec on the spec branch; its
@@ -617,8 +621,9 @@ You are running unattended; nobody can answer questions during this session.
 
 Review the finished change here, exactly once, before you finish:
 
-- When the change is complete and committed, start one reviewing sub-agent, and only one, on the changes since `origin/{self.base}`. Give it the issue and ask for the findings that are real. Do not run a review skill or other reviewers as well, and do not review a second time after fixing.
-- Fix what must not be merged as it is (a bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss), and the smaller findings where the fix is cheap and safe. If a finding is wrong, leave the code alone. Run the project's tests and commit the fixes to this branch.
+- When the change is complete and committed, start one reviewing sub-agent, and only one, with subagent_type "issue-reviewer", on the changes since `origin/{self.base}`. Give it the issue and ask for the findings that are real. Do not run a review skill or other reviewers as well, and do not review a second time after fixing.
+- Have what must not be merged as it is fixed (a bug, broken or failing tests, a requirement of the issue that is missing, a security problem, data loss), and the smaller findings where the fix is cheap and safe: if there is anything to fix, start one sub-agent with subagent_type "issue-fixer", give it the findings to fix, and have it run the project's tests and commit the fixes to this branch. If a finding is wrong, leave the code alone.
+- Do not pass a `model` parameter to the Agent tool; the subagent types carry their models.
 - A separate review of the pull request follows this session."""
 
     def _review_prompt(self, pr: PullRequest) -> str:
@@ -672,6 +677,23 @@ def _pr_body(task: Task, implemented: dict[str, Any]) -> str:
         if lines:
             body += "\n\n" + _findings("Decisions the agent made on its own", lines)
     return body
+
+
+def _issue_subagent_types(config: Config) -> dict[str, dict[str, str]]:
+    """A single issue's implementing session's subagent types: the review inside it
+    and the fixes of that review's findings, each on its role's model."""
+    return {
+        "issue-reviewer": {
+            "description": "Reviews the issue's finished change before the session ends. Report only, change nothing.",
+            "prompt": "You are the reviewing sub-agent of an implementing session. Review exactly the change you are asked to review against its issue and report the findings that are real. Change nothing.",
+            "model": config.review_model,
+        },
+        "issue-fixer": {
+            "description": "Fixes the findings of the review inside implementation on the issue's branch.",
+            "prompt": "You are the fixing sub-agent of an implementing session. Fix the review findings you are given on the current branch and nothing else, keep the tests green, commit. Never push.",
+            "model": config.fix_model,
+        },
+    }
 
 
 def _subagent_types(config: Config) -> dict[str, dict[str, str]]:

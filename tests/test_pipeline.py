@@ -92,10 +92,10 @@ def test_the_pr_is_open_before_its_review_starts(world: World):
     seen = []
     original = world.agent.run
 
-    def spy(prompt, cwd, schema, model, log_path):
+    def spy(prompt, cwd, schema, model, log_path, **kwargs):
         if "critical" in schema["properties"]:
             seen.append(([pr.head for pr in world.github.prs], list(world.workspace.pushed)))
-        return original(prompt, cwd, schema, model, log_path)
+        return original(prompt, cwd, schema, model, log_path, **kwargs)
 
     world.agent.run = spy  # type: ignore[method-assign]
     world.run()
@@ -119,6 +119,22 @@ def test_the_implementing_session_reviews_its_own_change_once(world: World):
     prompt = world.agent.session("implement").prompt
     assert "start one reviewing sub-agent, and only one" in prompt
     assert "exactly once" in prompt
+
+
+def test_a_single_issues_inside_review_and_fixes_run_on_their_roles_models(tmp_path: Path):
+    world = World(tmp_path, model="claude-fable-5", review_model="claude-sonnet-5",
+                  fix_model="claude-haiku-5")  # fmt: skip
+
+    world.run()
+
+    implement = world.agent.session("implement")
+    assert implement.model == "claude-fable-5"
+    assert {name: kind["model"] for name, kind in implement.agents.items()} == {
+        "issue-reviewer": "claude-sonnet-5",
+        "issue-fixer": "claude-haiku-5",
+    }
+    for name in implement.agents:
+        assert f'subagent_type "{name}"' in implement.prompt
 
 
 def test_the_pr_description_carries_the_decisions_the_agent_made(world: World):

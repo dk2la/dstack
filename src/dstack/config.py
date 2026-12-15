@@ -30,8 +30,10 @@ class Config:
     review_skill: str = "mattpocock-skills:code-review"
     model: str = DEFAULT_MODEL  # the main session: implements a single issue or a spec
     implement_model: str = DEFAULT_MODEL  # subagents that build a spec's tickets
-    review_model: str = DEFAULT_MODEL  # the review inside implementation and the PR review
-    fix_model: str = DEFAULT_MODEL  # every fix session
+    # The review inside implementation (a subagent, for a single issue and a spec) and the PR review
+    review_model: str = DEFAULT_MODEL
+    # The PR fix session, and the subagent that fixes the review inside implementation
+    fix_model: str = DEFAULT_MODEL
 
 
 def project_root() -> Path:
