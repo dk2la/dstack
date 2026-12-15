@@ -725,7 +725,7 @@
       column.appendChild(svg("rect", {
         "class": "stage-box", x: left + 0.5, y: 0.5, width: STAGE_W - 1, height: height - 1, rx: 8
       }));
-      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.name));
+      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.title || stage.name));
       var status = STAGE_STATUS[stage.status] || stage.status;
       if (typeof stage.duration_ms === "number") {
         status += " · " + duration(Math.round(stage.duration_ms / 1000));

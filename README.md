@@ -47,7 +47,7 @@ Each card shows its repo and title and links to GitHub. A Working card also show
 
 Clicking a card opens a large panel with the flow diagram of the issue's latest run, read from its log in `runs/`:
 
-- three columns for the pipeline's stages (implement, review, fix), each marked done, failed, running, not started or skipped. A run with one session per issue (the default, `review = "inside"`) shows review and fix as skipped; with `review = "separate"`, a finished run that needed no fix pass shows fix as skipped;
+- three columns for the pipeline's stages (implement, PR review, fix), each marked done, failed, running, not started or skipped. A finished run whose pull request review found nothing critical shows fix as skipped;
 - one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
 - arrows meaning "this triggered that", also from a sub-agent to what it started itself;
 - every node coloured by its status, and above the diagram how the run ended and how long it took;
@@ -94,7 +94,7 @@ ready-for-agent ──> agent-in-progress ──┬──> agent-done      merge
 | `agent-in-progress` | An agent is on it | Wait |
 | `agent-done` | Merged into `develop`; the issue stays open until the release is merged | Merge the release pull request when ready |
 | `needs-info` | The issue was too vague | Answer in a comment, re-add `ready-for-agent` |
-| `agent-failed` | The run failed, timed out, was interrupted, or was left with blocking review findings or red CI | Read the issue comment, then re-add `ready-for-agent` to retry |
+| `agent-failed` | The run failed, timed out, was interrupted, or was left with critical review findings after the fix, or red CI | Read the issue comment, then re-add `ready-for-agent` to retry |
 
 There are no automatic retries. A retry starts fresh from `develop` and replaces the earlier attempt's branch.
 
@@ -106,10 +106,12 @@ issue-<n>-<slug> ──PR, merged by dstack──> develop ──rolling PR, mer
 
 1. A worktree on `issue-<n>-<slug>` is created from `develop`, in dstack's private clone.
 2. Claude implements the issue with the implement skill, in auto mode.
-3. The same session reviews its finished change once, with one reviewing sub-agent, fixes what the review finds and reports what is still unresolved. One session per issue is the default (`review = "inside"`). With `review = "separate"`, a separate, fresh Claude session reviews the change with the review skill instead, and if it finds anything, one more session fixes it and reports what is still unresolved.
-4. The branch is pushed and a pull request into `develop` is opened.
-5. dstack merges it if no blocking finding is left and CI, if the repo has any, is green. Minor findings are merged anyway and recorded as a pull request comment. Otherwise the pull request stays open and the issue becomes `agent-failed`.
-6. The rolling `develop` → `master` pull request is created or updated. It lists the included issues as `Closes #N`, so merging it closes them. Only you merge it.
+3. The same session reviews its finished change once, with one reviewing sub-agent, and fixes what the review finds. It decides open questions itself and lists those decisions; `needs-info` is only for an issue where it is truly unclear what to do.
+4. The branch is pushed and a pull request into `develop` is opened. Its description is the session's summary and the decisions it made on its own.
+5. A separate, fresh Claude session that never saw the code being written reviews the pull request with the review skill and changes nothing. Its findings are split into critical (a bug, broken tests, an unmet requirement, a security problem, data loss) and the rest, and all of them are posted on the pull request in one comment.
+6. If any finding is critical, one more session fixes only those, and dstack pushes the fixes to the same pull request. No review follows it.
+7. dstack merges the pull request if no critical finding is left and CI, if the repo has any, is green. Otherwise the pull request stays open and the issue becomes `agent-failed`.
+8. The rolling `develop` → `master` pull request is created or updated. It lists the included issues as `Closes #N`, so merging it closes them. Only you merge it.
 
 dstack never pushes or merges to `master`, and never touches your own checkouts.
 
@@ -122,12 +124,16 @@ dstack never pushes or merges to `master`, and never touches your own checkouts.
 | `repos` | `[]` | Repos to watch; `dstack add` appends here |
 | `allowlist` | `["dk2la"]` | Only these users' issues trigger runs |
 | `poll_interval_seconds` | `60` | Seconds between polls |
-| `run_timeout_minutes` | `90` | Limit for one issue's whole run, CI wait included |
 | `integration_branch` | `"develop"` | Agents branch from and merge into it |
 | `release_branch` | `"master"` | Target of the rolling release pull request |
 | `implement_skill` | `"mattpocock-skills:implement"` | Skill the implementing session starts with |
-| `review_skill` | `"mattpocock-skills:code-review"` | Skill the reviewing session starts with; used only when `review = "separate"` |
-| `review` | `"inside"` | Where the review happens. `"inside"`: one session per issue, which reviews its own change once, fixes what it finds and reports what is left. `"separate"`: a fresh review session, and a fix session when it finds anything. Any other value is an error |
+| `review_skill` | `"mattpocock-skills:code-review"` | Skill the pull request review session starts with |
+| `model` | `"claude-opus-5-5"` | Model of the main session, which implements a single issue |
+| `implement_model` | `"claude-opus-5-5"` | Model of the subagents that build a spec's tickets |
+| `review_model` | `"claude-opus-5-5"` | Model of every review session: the one inside implementation and the pull request review |
+| `fix_model` | `"claude-opus-5-5"` | Model of every fix session, including the fix of critical pull request findings |
+
+Agent sessions have no time limit: a session that hangs shows in the UI by how long it has been running, and Ctrl-C on the watcher stops it. Waiting for CI gives up after 30 minutes, leaving the pull request open and the issue `agent-failed`.
 
 Environment variables: `DSTACK_HOME` moves the state directory (default `~/.dstack`); `DSTACK_ROOT` moves where `dstack.toml` and `runs/` are looked for (default: this repo).
 

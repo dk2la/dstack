@@ -364,6 +364,56 @@ def test_a_fix_session_that_leaves_blocking_findings_failed_the_run(
     assert diagram["outcome"] == outcome
 
 
+IMPLEMENTED = {"status": "done", "summary": "", "questions": "", "decisions": []}
+
+
+@pytest.mark.parametrize(
+    "left_critical, outcome", [(["a bug"], "failed"), ([], "done"), (["  "], "done")]
+)
+def test_critical_findings_left_after_the_fix_failed_the_run(
+    left_critical: list[str], outcome: str
+):
+    diagram = parse_log(
+        events(
+            session_result("s-implement", IMPLEMENTED),
+            session_result("s-review", {"critical": ["a bug"], "other": ["a nit"]}),
+            session_result("s-fix", {"unresolved_critical": left_critical}),
+        )
+    )
+
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
+    assert diagram["outcome"] == outcome
+
+
+def test_a_pr_review_with_nothing_critical_skips_the_fix():
+    diagram = parse_log(
+        events(
+            session_result("s-implement", IMPLEMENTED),
+            session_result("s-review", {"critical": [], "other": ["a nit"]}),
+        )
+    )
+
+    assert stages(diagram) == {"implement": "done", "review": "done", "fix": "skipped"}
+    assert diagram["outcome"] == "done"
+
+
+def test_critical_findings_that_never_reached_a_fix_failed_the_run():
+    diagram = parse_log(
+        events(
+            session_result("s-implement", IMPLEMENTED),
+            session_result("s-review", {"critical": ["a bug"], "other": []}),
+        )
+    )
+
+    assert diagram["outcome"] == "failed"
+
+
+def test_the_review_stage_is_titled_as_the_pr_review():
+    diagram = parse_log(recorded("implement-review"))
+
+    assert [stage["title"] for stage in diagram["stages"]] == ["implement", "PR review", "fix"]
+
+
 def test_findings_in_an_implement_answer_do_not_count_when_a_separate_review_followed():
     diagram = parse_log(
         events(

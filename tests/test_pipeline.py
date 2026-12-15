@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -22,15 +23,18 @@ BRANCH = "issue-7-add-csv-export"
 
 
 class World:
-    def __init__(self, tmp_path: Path, review: str = "inside") -> None:
+    def __init__(self, tmp_path: Path, **models: str) -> None:
         self.issue = make_issue()
         self.github = FakeGitHub(self.issue)
         self.workspace = FakeWorkspace(tmp_path / "worktrees")
         self.clock = FakeClock()
         self.agent = FakeAgent(self.clock)
         self.runs = tmp_path / "runs"
+        config = Config()
+        for role, model in models.items():  # e.g. review_model="claude-sonnet-5"
+            setattr(config, role, model)
         self.pipeline = Pipeline(
-            Config(review=review), self.github, self.workspace, self.agent, self.runs, clock=self.clock
+            config, self.github, self.workspace, self.agent, self.runs, clock=self.clock
         )
 
     def run(self):
@@ -39,14 +43,7 @@ class World:
 
 @pytest.fixture
 def world(tmp_path: Path) -> World:
-    """The default: the implementing session reviews its own change."""
     return World(tmp_path)
-
-
-@pytest.fixture
-def separate(tmp_path: Path) -> World:
-    """`review = "separate"`: a fresh review session, and a fix session after findings."""
-    return World(tmp_path, review="separate")
 
 
 def test_a_clean_run_merges_into_develop_and_marks_the_issue_done(world: World):
@@ -77,37 +74,138 @@ def test_the_issue_is_in_progress_while_the_agent_works(world: World):
     assert seen[0] == ("agent-in-progress",)
 
 
-def test_one_session_implements_and_reviews_an_issue(world: World):
+def test_one_session_implements_then_a_fresh_one_reviews_the_pr(world: World):
     outcome = world.run()
 
     assert outcome.status == "done"
-    assert world.agent.phases() == ["implement"]
+    assert world.agent.phases() == ["implement", "review"]
+    implement, review = world.agent.sessions
+    assert implement.prompt.startswith("/mattpocock-skills:implement ")
+    assert review.prompt.startswith("/mattpocock-skills:code-review ")
+    assert implement.cwd == review.cwd == world.workspace.root / BRANCH
     assert world.github.pr(BRANCH).state == "merged"
 
 
-def test_the_implementing_session_is_told_to_review_once_fix_and_report_what_is_left(
-    world: World,
-):
+def test_the_pr_is_open_before_its_review_starts(world: World):
+    seen = []
+    original = world.agent.run
+
+    def spy(prompt, cwd, schema, model, log_path):
+        if "critical" in schema["properties"]:
+            seen.append(([pr.head for pr in world.github.prs], list(world.workspace.pushed)))
+        return original(prompt, cwd, schema, model, log_path)
+
+    world.agent.run = spy  # type: ignore[method-assign]
+    world.run()
+
+    assert seen == [([BRANCH], [BRANCH])]
+
+
+def test_the_pr_review_looks_at_the_changes_against_develop_and_changes_nothing(world: World):
+    world.run()
+
+    prompt = world.agent.session("review").prompt
+    assert f"`{BRANCH}`" in prompt
+    assert "origin/develop" in prompt
+    assert world.github.pr(BRANCH).url in prompt
+    assert "do not change, commit or push anything" in prompt
+
+
+def test_the_implementing_session_reviews_its_own_change_once(world: World):
     world.run()
 
     prompt = world.agent.session("implement").prompt
-    assert prompt.startswith("/mattpocock-skills:implement ")
     assert "start one reviewing sub-agent, and only one" in prompt
     assert "exactly once" in prompt
-    assert "Fix the blocking findings" in prompt
-    assert "`unresolved_blocking` and `unresolved_minor`" in prompt
 
 
-def test_the_implementing_session_must_report_the_findings_it_left(world: World):
+def test_the_pr_description_carries_the_decisions_the_agent_made(world: World):
+    world.agent.implement = done(
+        summary="Added the export.", decisions=["Used commas, as the issue did not say"]
+    )
+
+    world.run()
+
+    body = world.github.pr(BRANCH).body
+    assert "Implements #7." in body
+    assert "Added the export." in body
+    assert "Used commas, as the issue did not say" in body
+
+
+def test_the_implementing_session_must_list_its_decisions(world: World):
     world.run()
 
     schema = world.agent.session("implement").schema
-    assert {"unresolved_blocking", "unresolved_minor"} <= set(schema["properties"])
-    assert {"unresolved_blocking", "unresolved_minor"} <= set(schema["required"])
+    assert "decisions" in schema["required"]
 
 
-def test_blocking_findings_the_implementing_session_left_keep_the_pr_open(world: World):
-    world.agent.implement = done(blocking=["Crashes on empty table"], minor=["Rename helper"])
+def test_a_clean_review_is_still_posted_on_the_pr(world: World):
+    world.run()
+
+    pr = world.github.pr(BRANCH)
+    assert len(pr.comments) == 1
+    assert "no findings" in pr.comments[0].lower()
+
+
+def test_all_findings_are_posted_on_the_pr_in_one_comment(world: World):
+    world.agent.review = findings(critical=["Crashes on empty table"], other=["Rename helper"])
+
+    world.run()
+
+    comments = world.github.pr(BRANCH).comments
+    both = [c for c in comments if "Crashes on empty table" in c and "Rename helper" in c]
+    assert len(both) == 1
+    assert comments[0] == both[0]
+
+
+def test_findings_that_are_not_critical_start_no_fix_and_are_merged(world: World):
+    world.agent.review = findings(other=["Rename helper"])
+
+    outcome = world.run()
+
+    pr = world.github.pr(BRANCH)
+    assert outcome.status == "done"
+    assert world.agent.phases() == ["implement", "review"]
+    assert pr.state == "merged"
+    assert "Rename helper" in pr.comments[0]
+    assert world.github.labels(7) == ("agent-done",)
+
+
+def test_critical_findings_get_one_fix_pushed_to_the_same_pr_and_no_second_review(
+    world: World,
+):
+    world.agent.review = findings(critical=["Crashes on empty table"], other=["Rename helper"])
+
+    outcome = world.run()
+
+    assert outcome.status == "done"
+    assert world.agent.phases() == ["implement", "review", "fix"]
+    prompt = world.agent.session("fix").prompt
+    assert "Crashes on empty table" in prompt
+    assert "Rename helper" not in prompt
+    assert world.workspace.pushed == [BRANCH, BRANCH]
+    assert [pr.head for pr in world.github.prs].count(BRANCH) == 1
+    assert world.github.pr(BRANCH).state == "merged"
+
+
+def test_the_fix_is_pushed_before_ci_is_awaited(world: World):
+    world.agent.review = findings(critical=["Crashes on empty table"])
+    pushed_at_ci = []
+    original = world.github.wait_for_ci
+
+    def spy(repo, number, timeout_seconds):
+        pushed_at_ci.append(len(world.workspace.pushed))
+        return original(repo, number, timeout_seconds)
+
+    world.github.wait_for_ci = spy  # type: ignore[method-assign]
+    world.run()
+
+    assert pushed_at_ci == [2]
+
+
+def test_critical_findings_left_after_the_fix_keep_the_pr_open(world: World):
+    world.agent.review = findings(critical=["Crashes on empty table"])
+    world.agent.fix = fixed(critical=["Crashes on empty table"])
 
     outcome = world.run()
 
@@ -116,62 +214,29 @@ def test_blocking_findings_the_implementing_session_left_keep_the_pr_open(world:
     assert outcome.pr_url == pr.url
     assert pr.state == "open"
     assert "Crashes on empty table" in pr.comments[-1]
-    assert "Rename helper" in pr.comments[-1]
-    assert "fix pass" not in pr.comments[-1]
     assert world.github.labels(7) == ("agent-failed",)
     assert pr.url in world.github.comments[7][-1]
-    assert world.agent.phases() == ["implement"]
+    assert world.agent.phases() == ["implement", "review", "fix"]
+    assert world.workspace.active == set()
 
 
-def test_minor_findings_the_implementing_session_left_are_merged_and_recorded(world: World):
-    world.agent.implement = done(minor=["Rename helper"])
-
-    outcome = world.run()
-
-    pr = world.github.pr(BRANCH)
-    assert outcome.status == "done"
-    assert pr.state == "merged"
-    assert "Rename helper" in pr.comments[-1]
-    assert world.agent.phases() == ["implement"]
-
-
-def test_an_implementing_session_that_reports_no_findings_lists_fails_the_run(world: World):
-    world.agent.implement = AgentRun(
-        ok=True, output={"status": "done", "summary": "Implemented it.", "questions": ""}
-    )
+def test_a_failed_review_session_fails_the_run_and_leaves_the_pr_open(world: World):
+    world.agent.review = AgentRun(ok=False, error="review crashed")
 
     outcome = world.run()
 
     assert outcome.status == "failed"
-    assert world.github.prs == []
+    assert world.github.pr(BRANCH).state == "open"
+    assert "review crashed" in world.github.comments[7][-1]
 
 
-def test_a_separate_review_leaves_the_implementing_session_as_it_was(separate: World):
-    separate.run()
+def test_a_review_that_returns_no_findings_lists_fails_the_run(world: World):
+    world.agent.review = AgentRun(ok=True, output={"critical": "none"})
 
-    implement = separate.agent.session("implement")
-    assert implement.prompt.endswith("it becomes the pull request description.")
-    assert "sub-agent" not in implement.prompt
-    assert "unresolved" not in implement.prompt
-    assert set(implement.schema["properties"]) == {"status", "summary", "questions"}
+    outcome = world.run()
 
-
-def test_a_separate_review_ignores_findings_in_the_implementing_sessions_answer(
-    separate: World,
-):
-    separate.agent.implement = done(blocking=["Not asked for"])
-
-    assert separate.run().status == "done"
-
-
-def test_implementation_and_review_are_separate_sessions_with_the_configured_skills(separate: World):
-    separate.run()
-
-    assert separate.agent.phases() == ["implement", "review"]
-    implement, review = separate.agent.sessions
-    assert implement.prompt.startswith("/mattpocock-skills:implement ")
-    assert review.prompt.startswith("/mattpocock-skills:code-review ")
-    assert implement.cwd == review.cwd == separate.workspace.root / BRANCH
+    assert outcome.status == "failed"
+    assert world.github.pr(BRANCH).state == "open"
 
 
 def test_the_agent_is_given_the_issue_and_its_discussion(world: World):
@@ -191,15 +256,6 @@ def test_comments_from_outside_the_allowlist_never_reach_the_agent(world: World)
     world.run()
 
     assert all("delete everything" not in session.prompt for session in world.agent.sessions)
-
-
-def test_a_review_that_returns_no_findings_lists_fails_the_run(separate: World):
-    separate.agent.review = AgentRun(ok=True, output={"blocking": "none"})
-
-    outcome = separate.run()
-
-    assert outcome.status == "failed"
-    assert separate.github.prs == []
 
 
 def test_commits_survive_locally_when_the_push_fails(world: World):
@@ -261,23 +317,74 @@ def test_a_failed_run_with_no_commits_pushes_nothing(world: World):
     assert world.workspace.pushed == []
 
 
-def test_a_timed_out_run_says_how_long_it_was_allowed(world: World):
-    world.agent.implement = AgentRun(ok=False, error="killed", timed_out=True)
+def test_a_session_that_takes_all_day_is_never_stopped_for_it(world: World):
+    world.agent.minutes_per_session = 24 * 60
+    world.agent.review = findings(critical=["bug"])
+
+    outcome = world.run()
+
+    assert outcome.status == "done"
+    assert world.agent.phases() == ["implement", "review", "fix"]
+    assert world.github.pr(BRANCH).state == "merged"
+
+
+def test_each_session_runs_on_the_model_of_its_role(tmp_path: Path):
+    world = World(
+        tmp_path,
+        model="claude-fable-5",
+        review_model="claude-sonnet-5",
+        fix_model="claude-haiku-5",
+    )
+    world.agent.review = findings(critical=["Crashes on empty table"])
+
+    world.run()
+
+    assert world.agent.models() == [
+        ("implement", "claude-fable-5"),
+        ("review", "claude-sonnet-5"),
+        ("fix", "claude-haiku-5"),
+    ]
+
+
+def test_by_default_every_session_runs_on_opus(world: World):
+    world.agent.review = findings(critical=["bug"])
+
+    world.run()
+
+    assert {model for _, model in world.agent.models()} == {"claude-opus-5-5"}
+
+
+def test_waiting_for_ci_gives_up_after_30_minutes(world: World):
+    world.agent.minutes_per_session = 300
+
+    world.run()
+
+    assert world.github.ci_limits == [30 * 60]
+
+
+def test_a_usage_limit_fails_the_task_and_says_when_the_window_resets(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    world.agent.implement = AgentRun(
+        ok=False, error="the subscription usage limit was hit", usage_limit_resets_at=1800003600.0
+    )
 
     outcome = world.run()
 
     assert outcome.status == "failed"
-    assert "90 minutes" in world.github.comments[7][-1]
+    assert outcome.paused_until == 1800003600.0
+    assert world.github.labels(7) == ("agent-failed",)
+    comment = world.github.comments[7][-1]
+    assert "usage limit" in comment
+    assert "2027-01-15 09:00 UTC" in comment
 
 
-def test_the_time_limit_covers_the_whole_run_not_each_session(separate: World):
-    separate.agent.minutes_per_session = 60
-    separate.agent.review = findings(blocking=["bug"])
+def test_an_ordinary_failure_does_not_pause_the_watcher(world: World):
+    world.agent.implement = AgentRun(ok=False, error="boom")
 
-    separate.run()
-
-    limits = [session.timeout_seconds for session in separate.agent.sessions]
-    assert limits == [90 * 60, 30 * 60, 0]
+    assert world.run().paused_until is None
 
 
 def test_an_agent_that_reports_failure_fails_the_run(world: World):
@@ -298,54 +405,6 @@ def test_success_without_any_commit_is_a_failure(world: World):
 
     assert outcome.status == "failed"
     assert world.github.prs == []
-
-
-def test_findings_get_one_fix_pass(separate: World):
-    separate.agent.review = findings(blocking=["Crashes on empty table"])
-
-    outcome = separate.run()
-
-    assert separate.agent.phases() == ["implement", "review", "fix"]
-    assert "Crashes on empty table" in separate.agent.session("fix").prompt
-    assert outcome.status == "done"
-    assert separate.github.pr(BRANCH).state == "merged"
-
-
-def test_blocking_findings_left_after_the_fix_pass_keep_the_pr_open(separate: World):
-    separate.agent.review = findings(blocking=["Crashes on empty table"])
-    separate.agent.fix = fixed(blocking=["Crashes on empty table"])
-
-    outcome = separate.run()
-
-    pr = separate.github.pr(BRANCH)
-    assert outcome.status == "failed"
-    assert outcome.pr_url == pr.url
-    assert pr.state == "open"
-    assert "Crashes on empty table" in pr.comments[-1]
-    assert separate.github.labels(7) == ("agent-failed",)
-    assert pr.url in separate.github.comments[7][-1]
-    assert separate.workspace.active == set()
-
-
-def test_minor_findings_are_merged_anyway_and_recorded_on_the_pr(separate: World):
-    separate.agent.review = findings(minor=["Rename helper"])
-    separate.agent.fix = fixed(minor=["Rename helper"])
-
-    outcome = separate.run()
-
-    pr = separate.github.pr(BRANCH)
-    assert outcome.status == "done"
-    assert pr.state == "merged"
-    assert "Rename helper" in pr.comments[-1]
-
-
-def test_a_failed_review_session_fails_the_run(separate: World):
-    separate.agent.review = AgentRun(ok=False, error="review crashed")
-
-    outcome = separate.run()
-
-    assert outcome.status == "failed"
-    assert "review crashed" in separate.github.comments[7][-1]
 
 
 def test_red_ci_keeps_the_pr_open(world: World):
@@ -371,6 +430,8 @@ def test_ci_that_never_finishes_keeps_the_pr_open(world: World):
 
     assert outcome.status == "failed"
     assert world.github.pr(BRANCH).state == "open"
+    assert world.github.labels(7) == ("agent-failed",)
+    assert "CI did not finish within 30 minutes" in world.github.comments[7][-1]
 
 
 def test_a_retry_reuses_the_open_pr(world: World):

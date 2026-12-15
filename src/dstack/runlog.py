@@ -6,6 +6,8 @@ import json
 from typing import Any, Literal, TypedDict
 
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
+# What the diagram calls each stage: the review is of the pull request, after implementation.
+STAGE_TITLES = {"implement": "implement", "review": "PR review", "fix": "fix"}
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
 LABEL_LIMIT = 80
@@ -240,6 +242,7 @@ class _Run:
             stages.append(
                 {
                     "name": stage.name,
+                    "title": STAGE_TITLES[stage.name],
                     "status": status,
                     "root": stage.root["id"],
                     "duration_ms": stage.duration_ms,
@@ -259,9 +262,11 @@ class _Run:
         (the pull request, its checks, the merge) is not in the log.
 
         The sessions' answers are read the way the pipeline reads them: an implement
-        session that did not finish, or an implement session (when it reviewed its own
-        change) or fix session that left blocking findings, failed the run even though
-        every session ended well.
+        session that did not finish, critical PR review findings that no fix session
+        took up, or a fix session that left critical findings failed the run even though
+        every session ended well. Logs from before the PR review (an implement session
+        that reviewed its own change alone, or `blocking` findings) are read as they
+        were then.
         """
         if live:
             return "running"
@@ -269,20 +274,30 @@ class _Run:
             return "failed"
         if "done" not in statuses:
             return "unknown"
-        implement, _, fix = (stage.answer for stage in self.stages)
+        implement, review, fix = (stage.answer for stage in self.stages)
         reported = implement.get("status") if isinstance(implement, dict) else None
         if reported == "needs_info":
             return "needs-info"
         if isinstance(reported, str) and reported != "done":
             return "failed"
+        critical = review.get("critical") if isinstance(review, dict) else None
+        if _any(critical):
+            left = fix.get("unresolved_critical") if isinstance(fix, dict) else None
+            if statuses[2] != "done" or _any(left):
+                return "failed"
         # An implement session's findings count only when it was the run's one session:
         # with a separate review the pipeline does not read them.
         alone = statuses[1] == "skipped"
         for answer in ((implement, fix) if alone else (fix,)):
             left_blocking = answer.get("unresolved_blocking") if isinstance(answer, dict) else None
-            if isinstance(left_blocking, list) and any(str(item).strip() for item in left_blocking):
+            if _any(left_blocking):
                 return "failed"
         return "done"
+
+
+def _any(findings: Any) -> bool:
+    """Whether a findings list from a session holds any finding."""
+    return isinstance(findings, list) and any(str(item).strip() for item in findings)
 
 
 def _command(tool: str, arguments: dict[str, Any]) -> str:
