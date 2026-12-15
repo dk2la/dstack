@@ -465,6 +465,30 @@ def test_a_retry_reuses_the_open_pr(world: World):
     assert [pr.head for pr in world.github.prs].count(BRANCH) == 1
 
 
+def test_a_retry_rewrites_the_open_prs_description_from_the_new_session(world: World):
+    world.github.create_pr(REPO, BRANCH, "develop", "old", "Old summary.")
+    world.agent.implement = done("New summary.", decisions=["Kept the old API"])
+
+    world.run()
+
+    body = world.github.pr(BRANCH).body
+    assert "Old summary." not in body
+    assert "New summary." in body
+    assert "Kept the old API" in body
+
+
+def test_a_spec_rerun_rewrites_its_open_prs_description(spec):
+    spec.github.create_pr(REPO, SPEC_BRANCH, "develop", "More text helpers (#6)", "Old summary.")
+    spec.agent.spec = spec_done(7, 8, 9, summary="All three helpers.")
+
+    spec.run()
+
+    body = spec.github.pr(SPEC_BRANCH).body
+    assert "Old summary." not in body
+    assert "All three helpers." in body
+    assert "#9: Add reverse_words" in body
+
+
 def test_the_release_pr_is_opened_and_left_for_the_user(world: World):
     world.run()
 

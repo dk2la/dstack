@@ -332,9 +332,13 @@ class _Run:
         if workspace.commits_ahead(self.worktree, self.base) == 0:
             raise _Failed("the agent reported success but committed nothing")
         workspace.push(self.worktree, self.branch)
-        self.pr = github.find_pr(self.repo, self.branch, self.base) or github.create_pr(
-            self.repo, self.branch, self.base, f"{self.issue.title} (#{self.issue.number})", body
-        )
+        self.pr = github.find_pr(self.repo, self.branch, self.base)
+        if self.pr is None:
+            title = f"{self.issue.title} (#{self.issue.number})"
+            self.pr = github.create_pr(self.repo, self.branch, self.base, title, body)
+        elif self.pr.body != body:
+            # An earlier run's PR: it now describes this run's session.
+            github.edit_pr_body(self.repo, self.pr.number, body)
         return self.pr
 
     def review_and_fix(self, pr: PullRequest) -> None:
