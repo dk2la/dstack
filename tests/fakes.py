@@ -51,12 +51,18 @@ class FakeGitHub:
         self.down_repos: set[str] = set()
         self.stranger_comments: list[tuple[str, str]] = []
         self.fail_on: set[str] = set()
+        self.parents: dict[tuple[str, int], int] = {}  # a sub-issue's parent, by repo and number
         self.ci_limits: list[float] = []
         for issue in issues:
             self.add("dk2la/demo", issue)
 
     def add(self, repo: str, issue: Issue) -> None:
         self.issues[(repo, issue.number)] = issue
+
+    def link(self, repo: str, parent: int, *children: int) -> None:
+        """Make `children` sub-issues of `parent`, in that order."""
+        for child in children:
+            self.parents[(repo, child)] = parent
 
     # -- helpers for assertions -------------------------------------------
     def labels(self, number: int, repo: str = "dk2la/demo") -> tuple[str, ...]:
@@ -81,6 +87,19 @@ class FakeGitHub:
     def get_issue(self, repo: str, number: int) -> Issue | None:
         self._check("get_issue", repo)
         return self.issues.get((repo, number))
+
+    def sub_issues(self, repo: str, number: int) -> list[Issue]:
+        self._check("sub_issues", repo)
+        return [
+            self.issues[(owner, child)]
+            for (owner, child), parent in self.parents.items()
+            if (owner, parent) == (repo, number) and self.issues[(owner, child)].state == "open"
+        ]
+
+    def parent(self, repo: str, number: int) -> Issue | None:
+        self._check("parent", repo)
+        found = self.parents.get((repo, number))
+        return None if found is None else self.issues.get((repo, found))
 
     def issue_comments(self, repo: str, number: int) -> list[tuple[str, str]]:
         self._check("issue_comments")

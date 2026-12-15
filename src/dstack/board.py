@@ -22,6 +22,7 @@ from dstack.github import (
     closed_issues,
 )
 from dstack.runs import Runs, current_stage
+from dstack.tasks import queued_tasks
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -134,10 +135,12 @@ class Board:
             return _card(repo, issue, run=run_of(issue, live), **shown)
 
         # The note is the one `dstack status` prints beside the issue.
+        # A spec is one card; its tickets have none of their own.
         queued = [
-            card(issue, note=queue_note(issue, self._config.allowlist, resolved), pr=own_pr(issue))
-            for issue in issues(READY)
-        ]
+            card(task.issue, note=queue_note(task, self._config.allowlist, resolved),
+                 pr=own_pr(task.issue))
+            for task in queued_tasks(github, repo, issues(READY))
+        ]  # fmt: skip
         working = [card(issue, live=True, pr=own_pr(issue)) for issue in issues(IN_PROGRESS)]
 
         release = github.find_pr(repo, integration, self._config.release_branch)

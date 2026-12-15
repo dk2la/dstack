@@ -103,6 +103,8 @@ class GitHubReader(Protocol):
     def get_issue(self, repo: str, number: int) -> Issue | None: ...
     def find_pr(self, repo: str, head: str, base: str) -> PullRequest | None: ...
     def list_prs(self, repo: str, base: str) -> list[PullRequest]: ...
+    def sub_issues(self, repo: str, number: int) -> list[Issue]: ...
+    def parent(self, repo: str, number: int) -> Issue | None: ...
 
 
 _PR_FIELDS = "number,url,body,title,createdAt,headRefName"
@@ -134,6 +136,23 @@ class GitHub:
                 return None
             raise GitHubError(done.stderr.strip())
         return _issue(json.loads(done.stdout))
+
+    def sub_issues(self, repo: str, number: int) -> list[Issue]:
+        """The issue's open sub-issues, in the order GitHub keeps them."""
+        out = self._gh(
+            "api", "--paginate", f"repos/{repo}/issues/{number}/sub_issues?per_page=100",
+            "--jq", '.[] | select(.state == "open")',
+        )  # fmt: skip
+        return [_rest_issue(json.loads(line)) for line in out.splitlines() if line.strip()]
+
+    def parent(self, repo: str, number: int) -> Issue | None:
+        """The issue's parent, if it is a sub-issue."""
+        done = self._run("api", f"repos/{repo}/issues/{number}/parent")
+        if done.returncode != 0:
+            if "HTTP 404" in done.stderr:
+                return None
+            raise GitHubError(done.stderr.strip())
+        return _rest_issue(json.loads(done.stdout))
 
     def issue_comments(self, repo: str, number: int) -> list[tuple[str, str]]:
         """The issue's discussion as (author, body) pairs, oldest first."""
@@ -294,4 +313,19 @@ def _issue(item: dict[str, Any]) -> Issue:
         updated_at=item.get("updatedAt", ""),
         state=str(item.get("state", "open")).lower(),
         url=item.get("url", ""),
+    )
+
+
+def _rest_issue(item: dict[str, Any]) -> Issue:
+    """An issue as GitHub's REST API gives it, which the sub-issues endpoints use."""
+    return Issue(
+        number=item["number"],
+        title=item["title"],
+        body=item.get("body") or "",
+        author=(item.get("user") or {}).get("login", ""),
+        labels=tuple(label["name"] for label in item.get("labels") or []),
+        created_at=item.get("created_at") or "",
+        updated_at=item.get("updated_at") or "",
+        state=str(item.get("state", "open")).lower(),
+        url=item.get("html_url") or "",
     )

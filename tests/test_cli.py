@@ -144,6 +144,22 @@ def test_status_shows_queue_running_and_recent_results():
     assert "agent-failed" in recent
 
 
+def test_status_shows_a_spec_with_its_ticket_count_and_not_its_tickets():
+    github = FakeGitHub(
+        make_issue(1, "Spec runs"),
+        make_issue(2, "First ticket"),
+        make_issue(3, "Second ticket", labels=(), author="stranger"),
+    )
+    github.link(DEMO, 1, 2, 3)
+
+    report = status_report(Config(repos=[DEMO]), github)
+
+    queue = report.split("Running")[0]
+    assert "#1 Spec runs  [spec, 2 tickets]" in queue
+    assert "stranger (ticket #3) is not on the allowlist" in queue
+    assert "#2 First ticket" not in queue
+
+
 def test_status_with_no_repos_says_how_to_add_one():
     assert "dstack add" in status_report(Config(), FakeGitHub())
 
