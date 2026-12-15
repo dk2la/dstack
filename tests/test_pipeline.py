@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -359,6 +360,31 @@ def test_waiting_for_ci_gives_up_after_30_minutes(world: World):
     world.run()
 
     assert world.github.ci_limits == [30 * 60]
+
+
+def test_a_usage_limit_fails_the_task_and_says_when_the_window_resets(
+    world: World, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    world.agent.implement = AgentRun(
+        ok=False, error="the subscription usage limit was hit", usage_limit_resets_at=1800003600.0
+    )
+
+    outcome = world.run()
+
+    assert outcome.status == "failed"
+    assert outcome.paused_until == 1800003600.0
+    assert world.github.labels(7) == ("agent-failed",)
+    comment = world.github.comments[7][-1]
+    assert "usage limit" in comment
+    assert "2027-01-15 09:00 UTC" in comment
+
+
+def test_an_ordinary_failure_does_not_pause_the_watcher(world: World):
+    world.agent.implement = AgentRun(ok=False, error="boom")
+
+    assert world.run().paused_until is None
 
 
 def test_an_agent_that_reports_failure_fails_the_run(world: World):

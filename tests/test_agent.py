@@ -129,3 +129,52 @@ def test_a_missing_claude_executable_is_reported(tmp_path: Path):
 
     assert not run.ok
     assert "no-such-claude" in run.error
+
+
+USAGE_LIMIT_LOG = Path(__file__).parent / "fixtures" / "logs" / "real-usage-limit.log"
+
+
+def test_recognises_the_recorded_usage_limit_result(fake_claude, tmp_path: Path):
+    agent = fake_claude(f"sys.stdout.write(open({str(USAGE_LIMIT_LOG)!r}).read())")
+    before = time.time()
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert not run.ok
+    assert run.usage_limit_resets_at is not None
+    # The recorded log names no reset time: dstack waits an hour, then tries again.
+    assert before + 3600 <= run.usage_limit_resets_at <= time.time() + 3600
+    assert "usage limit" in run.error
+
+
+def test_takes_the_reset_time_from_the_rate_limit_event(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info':"
+        " {'status': 'rejected', 'resetsAt': 1800000000}}))\n"
+        + result_line(is_error=True, api_error="usage_limit_reached")
+    )
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.usage_limit_resets_at == 1800000000
+
+
+def test_takes_the_reset_time_from_the_result_text(fake_claude, tmp_path: Path):
+    agent = fake_claude(result_line(is_error=True, result="Claude AI usage limit reached|1800000000"))
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.usage_limit_resets_at == 1800000000
+
+
+def test_an_allowed_rate_limit_event_is_not_a_usage_limit(fake_claude, tmp_path: Path):
+    agent = fake_claude(
+        "print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info':"
+        " {'status': 'allowed', 'resetsAt': 1800000000}}))\n"
+        + result_line(structured_output={"status": "done"})
+    )
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.ok
+    assert run.usage_limit_resets_at is None

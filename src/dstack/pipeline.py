@@ -19,6 +19,7 @@ from typing import Any, Literal, Protocol
 from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
+from dstack.pause import format_reset
 from dstack.workspace import branch_name
 
 IMPLEMENT_SCHEMA: dict[str, Any] = {
@@ -100,13 +101,18 @@ class Outcome:
     log_path: Path
     pr_url: str = ""
     label_set: bool = True  # False when a failure could not be labelled on GitHub
+    # When the subscription usage limit stopped the task: when its window resets.
+    paused_until: float | None = None
 
 
 class _Failed(Exception):
-    def __init__(self, reason: str, pr: PullRequest | None = None) -> None:
+    def __init__(
+        self, reason: str, pr: PullRequest | None = None, paused_until: float | None = None
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.pr = pr
+        self.paused_until = paused_until
 
 
 def release_body(existing: str, issue: Issue) -> str:
@@ -146,7 +152,9 @@ class Pipeline:
         try:
             return run.work()
         except _Failed as failure:
-            return run.fail(failure.reason, failure.pr)
+            outcome = run.fail(failure.reason, failure.pr)
+            outcome.paused_until = failure.paused_until
+            return outcome
         except Exception as error:  # noqa: BLE001 - one bad run must not stop the watcher
             return run.fail(f"unexpected error: {error}", run.pr)
         finally:
@@ -321,6 +329,13 @@ f"Commits so far could not be pushed; they are kept on branch "
     def _session(self, prompt: str, schema: dict[str, Any], model: str) -> AgentRun:
         assert self.worktree is not None
         run = self.p.agent.run(prompt, self.worktree, schema, model, self.log_path)
+        if run.usage_limit_resets_at is not None:
+            resets = run.usage_limit_resets_at
+            raise _Failed(
+                "the subscription usage limit was hit; the usage window resets at "
+                f"{format_reset(resets)}, and dstack starts nothing until then",
+                paused_until=resets,
+            )
         if not run.ok:
             raise _Failed(run.error or "the agent session failed")
         return run

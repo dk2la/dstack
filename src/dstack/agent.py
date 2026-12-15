@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +24,14 @@ class AgentRun:
     output: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     interrupted: bool = False
+    # Set when the subscription usage limit stopped the session: when the window
+    # resets, in seconds since the epoch.
+    usage_limit_resets_at: float | None = None
+
+
+# How long to wait when a usage-limit result names no reset time.
+UNREPORTED_RESET_SECONDS = 60 * 60
+_LIMIT_TEXT = re.compile(r"usage limit reached(?:\|(\d+))?|hit your limit", re.IGNORECASE)
 
 
 class Agent:
@@ -99,6 +109,7 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
 
 def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun:
     result: dict[str, Any] | None = None
+    rejected_until: float | None = None
     with log_path.open("rb") as log:
         log.seek(start)
         for raw in log:
@@ -109,11 +120,24 @@ def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun
                 event = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(event, dict) and event.get("type") == "result":
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "result":
                 result = event
+            elif event.get("type") == "rate_limit_event":
+                info = event.get("rate_limit_info")
+                if isinstance(info, dict) and info.get("status") == "rejected":
+                    resets = info.get("resetsAt")
+                    if isinstance(resets, int | float):
+                        rejected_until = float(resets)
 
     if result is None:
         return AgentRun(ok=False, error=f"the session ended without a result (exit code {returncode})")
+    limited = _usage_limit(result, rejected_until)
+    if limited is not None:
+        return AgentRun(
+            ok=False, error="the subscription usage limit was hit", usage_limit_resets_at=limited
+        )
     if result.get("is_error") or result.get("subtype") != "success":
         detail = result.get("result") or result.get("subtype") or "unknown error"
         return AgentRun(ok=False, error=f"the session reported an error: {detail}")
@@ -121,3 +145,17 @@ def _read_result(log_path: Path, start: int, returncode: int | None) -> AgentRun
     if not isinstance(output, dict):
         return AgentRun(ok=False, error="the session returned no structured result")
     return AgentRun(ok=True, output=output)
+
+
+def _usage_limit(result: dict[str, Any], rejected_until: float | None) -> float | None:
+    """When the usage window resets, if the session was stopped by the usage limit."""
+    if not result.get("is_error"):
+        return None
+    match = _LIMIT_TEXT.search(str(result.get("result") or ""))
+    if result.get("api_error") != "usage_limit_reached" and match is None:
+        return None
+    if match is not None and match.group(1):
+        return float(match.group(1))
+    if rejected_until is not None:
+        return rejected_until
+    return time.time() + UNREPORTED_RESET_SECONDS

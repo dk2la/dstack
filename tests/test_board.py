@@ -151,6 +151,25 @@ def test_a_queued_issue_from_a_stranger_says_so(page: Page):
     assert card["note"] == "skipped: stranger is not on the allowlist"
 
 
+def test_a_spec_is_queued_without_cards_for_its_tickets(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(2))
+    page.github.add(DEMO, make_issue(3, labels=()))
+    page.github.link(DEMO, 1, 2, 3)
+
+    assert cards(page.column("queued")) == [(DEMO, 1)]
+
+
+def test_a_spec_with_a_stranger_on_a_ticket_names_the_ticket_and_author(page: Page):
+    page.github.add(DEMO, make_issue(1))
+    page.github.add(DEMO, make_issue(2, labels=(), author="stranger"))
+    page.github.link(DEMO, 1, 2)
+
+    [card] = page.column("queued")
+
+    assert card["note"] == "skipped: stranger (ticket #2) is not on the allowlist"
+
+
 def test_working_shows_every_open_in_progress_issue(page: Page):
     page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
     page.github.add(OTHER, make_issue(2, labels=("agent-in-progress",)))
