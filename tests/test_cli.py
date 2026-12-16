@@ -11,6 +11,7 @@ import pytest
 from dstack.board import Board
 from dstack.cli import add_repo_command, parse_args, run_watch, status_report
 from dstack.config import Config, load_config
+from dstack.usage import UNKNOWN, LimitWindow, Limits
 
 from dstack.watcher import watcher_lock
 
@@ -384,3 +385,24 @@ def test_status_says_nothing_of_a_pause_that_has_ended(tmp_path: Path):
     )
 
     assert "paused" not in report
+
+
+def test_status_opens_with_the_claude_limits_line():
+    limits = Limits(
+        (LimitWindow("5h", 33, 1800000000 + 3600, "allowed"),), None, 1800000000, "/usage"
+    )
+
+    report = status_report(
+        Config(repos=[DEMO]), FakeGitHub(), clock=lambda: 1800000000, limits=limits
+    )
+
+    first, blank, repo = report.splitlines()[:3]
+    assert first.startswith("Claude limits: 5h 33% (resets ")
+    assert (blank, repo) == ("", DEMO)
+
+
+def test_status_says_the_limits_are_unknown_when_there_is_no_data():
+    for config in (Config(repos=[DEMO]), Config()):
+        report = status_report(config, FakeGitHub(), limits=UNKNOWN)
+
+        assert report.splitlines()[0] == "Claude limits unknown"

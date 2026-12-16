@@ -17,6 +17,7 @@ from dstack.github import DONE, FAILED, IN_PROGRESS, READY, Issue
 from dstack.pause import clear_pause, format_reset, read_pause, write_pause
 from dstack.pipeline import Outcome
 from dstack.tasks import Task, queued_tasks
+from dstack.usage import UNKNOWN, Limits
 
 _BLOCKED_BY = re.compile(r"blocked by[\s:*_]*(?:issues?\s+)?((?:#\d+(?:\s*(?:,|and)\s*)*)+)", re.IGNORECASE)
 
@@ -179,10 +180,12 @@ class Watcher:
         on_pass_end: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.time,
         pause_file: Path | None = None,
+        usage: Callable[[], Limits] | None = None,
     ) -> None:
         """`clock` is wall-clock time in seconds since the epoch: usage limits reset
         at a time of day. `pause_file` keeps a pause across restarts and shows it to
-        `dstack status`."""
+        `dstack status`. `usage` reads the account's Limit windows, once per pass, into
+        `limits`; they are only shown, never acted on."""
         self.config = config
         self.github = github
         self.workspace = workspace
@@ -192,6 +195,8 @@ class Watcher:
         self.tasks_per_repo = tasks_per_repo
         self.sleep = sleep
         self.on_pass_end = on_pass_end
+        self.usage = usage
+        self.limits: Limits = UNKNOWN
         self._tasks: dict[str, list[threading.Thread]] = {}
         self._recovered: set[str] = set()
         self._cleared = False
@@ -217,7 +222,7 @@ class Watcher:
             self.wait(timeout=60)
 
     def poll(self) -> None:
-        """One pass over every repo, then the end-of-pass hook if there is one.
+        """One pass over every repo, a reading of the limits, then the end-of-pass hook.
 
         A repo that cannot be reached is retried next pass.
         """
@@ -231,6 +236,11 @@ class Watcher:
                 self._poll_repo(repo)
             except Exception as error:  # noqa: BLE001 - usually the network; keep watching
                 self.notifier.line(f"{repo}: poll failed, will retry: {error}")
+        if self.usage is not None:
+            try:
+                self.limits = self.usage()
+            except Exception:  # noqa: BLE001 - the limits are only shown; keep watching
+                self.limits = UNKNOWN
         if self.on_pass_end is not None:
             try:
                 self.on_pass_end()

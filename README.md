@@ -20,9 +20,23 @@ Run every command from this directory with `uv run dstack …`.
 |---|---|
 | `dstack add owner/repo` | Registers the repo, clones it privately, creates missing labels and `develop`, tries to protect `master`. Safe to repeat. |
 | `dstack watch` | Polls every 60s and works the queue. `--once` does a single pass and exits when its tasks finish. `--ui` also serves a local page (see below); `--port N` chooses its port. |
-| `dstack status` | Read-only view of each repo's queue, running task and recent results. A spec is listed once, as `[spec, K tickets]`. While the watcher is paused for the usage limit, it says until when. |
+| `dstack status` | Read-only view of each repo's queue, running task and recent results, after one line with the Claude account's limits (see below). A spec is listed once, as `[spec, K tickets]`. While the watcher is paused for the usage limit, it says until when. |
 
 Stop the watcher with Ctrl-C. Running agent sessions are ended and their issues become `agent-failed`.
+
+### Claude limits
+
+`dstack status` starts with the account's Limit windows, for example:
+
+```
+Claude limits: 5h 33% (resets 03:20) · week 14% (resets Dec 21) · week Fable 17%
+```
+
+Each window shows how much of it is used and when it resets: a time when that is within a day, a date otherwise, and nothing when it resets with the window before it. The windows cover the whole account, your own interactive sessions included.
+
+The numbers come from `claude -p /usage`, which spends no tokens; every `Current …: N% used · … resets …` line of its answer is one window, the per-model weekly windows included, and the rest of the text is ignored. When that call fails or none of its lines can be read, dstack uses the latest `rate_limit_event` in the run logs under `runs/` instead (the 5-hour and weekly windows) and ends the line with `(data from HH:MM)`, since that may be stale. With neither, the line says `Claude limits unknown`.
+
+The watcher reads the limits the same way once per pass. They are only shown: dstack never stops or delays a run because of them.
 
 ### The page
 
