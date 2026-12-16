@@ -318,6 +318,7 @@
   #graph .node .label { fill: var(--text); font-size: 12.5px; font-weight: 500; }
   #graph .node .facts, #graph .node .doing { fill: var(--muted); font-family: var(--font-mono); font-size: 11px; }
   #graph .node .doing { fill: var(--text); }
+  #graph .node .cost { fill: var(--muted); font-family: var(--font-mono); font-size: 10.5px; }
   #graph .node:hover .card { stroke: var(--muted); }
   #graph .node:focus-visible .card { stroke: var(--accent); stroke-width: 2; }
   #graph .node.open .card { fill: var(--surface); stroke: var(--text); }
@@ -693,7 +694,7 @@
   var RUN_HASH = "#run=";
   var RUN_POLL_MS = 2000; // how often a live run is asked for again
   // The graph's grid: a node card, the room between columns and rows, and between stages.
-  var NODE_W = 230, NODE_H = 64, COL_GAP = 56, ROW_GAP = 24, BAND_GAP = 72, BAND_HEAD = 52;
+  var NODE_W = 280, NODE_H = 64, COL_GAP = 56, ROW_GAP = 24, BAND_GAP = 72, BAND_HEAD = 52;
   var BAND_LINE = 38.5; // the height of the line under a stage's name and status
   var DOING_H = 16; // what the working node grows by, for its "doing now" line
   var ZOOM_MIN = 0.15, ZOOM_MAX = 3, ZOOM_STEP = 1.25, FIT_MARGIN = 32;
@@ -860,11 +861,52 @@
     return withStatus ? text + " (" + (STAGE_STATUS[node.status] || node.status) + ")" : text;
   }
 
-  // The facts on a node card's monospace line, such as its Spend and Context fill.
-  // Each is a short string; nothing is shown when there are none.
+  // The facts on a node card's monospace line: its Spend (steps, time, tokens) and,
+  // for a session or sub-agent, its Context fill. Nothing for a stage with no node.
   function nodeFacts(node, run) {
-    return [];
+    var facts = [];
+    var spend = node.spend;
+    if (spend) {
+      facts.push(spend.steps + (spend.steps === 1 ? " step" : " steps"));
+      if (typeof spend.duration_ms === "number") facts.push(shortDuration(spend.duration_ms));
+      var used = spendTokens(spend);
+      if (used > 0) facts.push(tokenCount(used) + " tok");
+    }
+    if (node.context) facts.push("ctx " + percent(node.context.fill));
+    return facts;
   }
+
+  // The tokens a Spend counts: input, output and cache read.
+  function spendTokens(spend) {
+    return spend.input_tokens + spend.output_tokens + spend.cache_read_tokens;
+  }
+
+  function tokenCount(tokens) {
+    if (tokens < 1000) return String(tokens);
+    if (tokens < 999500) return Math.round(tokens / 1000) + "k";
+    return (tokens / 1e6).toFixed(tokens < 9.95e6 ? 1 : 0) + "M";
+  }
+
+  // A share from 0 to 1 as a whole percentage; a little that rounds to nothing is "<1%".
+  function percent(share) {
+    var whole = Math.round(share * 100);
+    return whole === 0 && share > 0 ? "<1%" : whole + "%";
+  }
+
+  function shortDuration(ms) {
+    var seconds = Math.round(ms / 1000);
+    if (seconds < 60) return seconds + "s";
+    var minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + "m " + (seconds % 60) + "s";
+    return Math.floor(minutes / 60) + "h " + (minutes % 60) + "m";
+  }
+
+  // Claude's cost of a session, or the sum over a run: what the same tokens would cost
+  // on the API, which is not what a subscription pays.
+  function apiCost(cost) {
+    return "$" + cost.toFixed(2);
+  }
+  var API_EQUIVALENT = "API equivalent: what these tokens would cost on the Claude API, not money paid under a subscription";
 
   // The icon of a node's kind, drawn in a 12px square at (x, y).
   function kindIcon(kind, x, y) {
@@ -880,7 +922,9 @@
     var x = box.x, y = box.y;
     var shown = active ? "at work" : STAGE_STATUS[node.status] || node.status;
     var facts = nodeFacts(node, run);
+    var cost = node.spend && typeof node.spend.cost_usd === "number" ? apiCost(node.spend.cost_usd) + " API eq." : "";
     var said = caption(node, true) + (facts.length ? ", " + facts.join(", ") : "") +
+      (cost ? ", " + apiCost(node.spend.cost_usd) + " API equivalent" : "") +
       (doing ? ", doing now: " + doing : "");
     var group = svg("g", {
       "class": "node " + node.kind + " s-" + node.status + (active ? " active" : "") +
@@ -894,6 +938,9 @@
     group.appendChild(kindIcon(node.kind, x + 14, y + 9));
     group.appendChild(svg("text", { "class": "kind", x: x + 32, y: y + 19 },
       (KINDS[node.kind] || node.kind) + " · " + shown));
+    if (cost) {
+      group.appendChild(svg("text", { "class": "cost", x: x + box.width - 10, y: y + 19, "text-anchor": "end" }, cost));
+    }
     group.appendChild(svg("text", { "class": "label", x: x + 14, y: y + 38 }, clip(node.label, box.width - 24, 7)));
     if (facts.length) {
       group.appendChild(svg("text", { "class": "facts", x: x + 14, y: y + 55 }, clip(facts.join(" · "), box.width - 24, 6.7)));
@@ -1256,6 +1303,28 @@
     var started = new Date(run.started_at);
     if (!isNaN(started)) {
       runMeta.appendChild(element("span", "", "started " + started.toLocaleString()));
+    }
+    renderRunSpend(run);
+  }
+
+  // The run's Spend, its cost as the API equivalent, and its main session's Context fill.
+  function renderRunSpend(run) {
+    var spend = run.spend;
+    if (spend) {
+      var used = spendTokens(spend);
+      runMeta.appendChild(element("span", "", spend.steps + (spend.steps === 1 ? " step" : " steps") +
+        (used > 0 ? " · " + tokenCount(used) + " tok" : "")))
+        .title = "Spend: " + spend.input_tokens.toLocaleString() + " input, " +
+          spend.output_tokens.toLocaleString() + " output and " +
+          spend.cache_read_tokens.toLocaleString() + " cache-read tokens";
+      if (typeof spend.cost_usd === "number") {
+        runMeta.appendChild(element("span", "", apiCost(spend.cost_usd) + " API equivalent")).title = API_EQUIVALENT;
+      }
+    }
+    if (run.context) {
+      runMeta.appendChild(element("span", "", "ctx " + percent(run.context.fill)))
+        .title = "Context fill of the main session: " + run.context.tokens.toLocaleString() +
+          " of " + run.context.window.toLocaleString() + " tokens";
     }
   }
 
