@@ -1,5 +1,6 @@
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,13 +42,17 @@ class World:
     def run(self):
         return self.pipeline.run(REPO, Task(self.issue))
 
-    def after_agent(self, *, live: bool = False) -> dict[str, tuple[str, str | None]]:
-        """What the run's log says happened after the sessions, stage by stage, read
-        the way the page reads it: each stage's status and the pull request it names."""
+    def diagram(self, *, live: bool = False) -> dict[str, Any]:
+        """The run's log, read the way the page reads it."""
         folder = self.runs / REPO.replace("/", "--")
         logs = list(folder.iterdir()) if folder.exists() else []
         assert len(logs) <= 1
-        diagram = parse_log(logs[0].read_bytes() if logs else b"", live=live)
+        return parse_log(logs[0].read_bytes() if logs else b"", live=live)
+
+    def after_agent(self, *, live: bool = False) -> dict[str, tuple[str, str | None]]:
+        """What the run's log says happened after the sessions, stage by stage: each
+        stage's status and the pull request it names."""
+        diagram = self.diagram(live=live)
         return {stage["title"]: (stage["status"], stage["url"]) for stage in diagram["stages"][3:]}
 
 
@@ -1050,10 +1055,13 @@ def test_the_log_of_a_run_whose_release_pr_could_not_be_updated_tells_it(world: 
 
     world.github.find_pr = no_release  # type: ignore[method-assign]
 
-    world.run()
+    outcome = world.run()
 
     assert world.after_agent()["merge"][0] == "done"
     assert world.after_agent()["release PR"][0] == "failed"
+    # The work was merged, so the run is done, as the pipeline says, with a failed stage.
+    assert outcome.status == "done"
+    assert world.diagram()["outcome"] == "done"
 
 
 def test_the_log_of_a_run_that_committed_nothing_tells_no_pr_was_opened(world: World):

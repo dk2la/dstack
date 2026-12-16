@@ -14,6 +14,8 @@ STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order t
 # pipeline writes each step into the run's log as a `PIPELINE_EVENT` line.
 AFTER_AGENT = ("pr", "ci", "merge", "release")
 PIPELINE_EVENT = "dstack"
+# The stages after the merge: the work is in, so their failing does not fail the run.
+BEST_EFFORT = frozenset({"release"})
 # The order the pipeline takes the stages in: it pushes and opens the pull request before
 # the PR review. The diagram lists them as `STAGES + AFTER_AGENT`.
 PIPELINE_ORDER = ("implement", "pr", "review", "fix", "ci", "merge", "release")
@@ -576,8 +578,11 @@ class _Run:
         return None if stage is None else _context(stage, stage.tallies[stage.root["id"]])
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
-        """How the run ended, as far as its log can tell: what followed the sessions
-        (the pull request, its checks, the merge) is not in the log.
+        """How the run ended, as the pipeline decided it.
+
+        A failed stage fails the run, except a best-effort one: once the work is merged,
+        a release pull request that could not be updated leaves its stage failed and the
+        run done.
 
         The sessions' answers are read the way the pipeline reads them: an implement
         session that did not finish, critical PR review findings that no fix session
@@ -588,7 +593,8 @@ class _Run:
         """
         if live:
             return "running"
-        if "failed" in statuses:
+        stages = STAGES + AFTER_AGENT
+        if any(status == "failed" and name not in BEST_EFFORT for name, status in zip(stages, statuses)):
             return "failed"
         if "done" not in statuses:
             return "unknown"
