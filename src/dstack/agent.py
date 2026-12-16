@@ -31,6 +31,11 @@ class AgentRun:
     usage_limit_resets_at: float | None = None
 
 
+# Set on every session. `claude -p` kills background subagents 10 minutes after the last turn
+# by default; a spec session ends its turns while its ticket subagents still work, so it must
+# wait for them however long they take. `stop_all` still ends a session when the watcher stops.
+_SESSION_ENV = {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
+
 # How long to wait when a usage-limit result names no reset time.
 UNREPORTED_RESET_SECONDS = 60 * 60
 _LIMIT_TEXT = re.compile(r"usage limit reached(?:\|(\d+))?|hit your limit", re.IGNORECASE)
@@ -84,6 +89,7 @@ class Agent:
                     process = subprocess.Popen(
                         argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
                         stderr=subprocess.STDOUT, start_new_session=True,
+                        env={**os.environ, **_SESSION_ENV},
                     )  # fmt: skip
                     self._running.add(process)
             except OSError as error:
