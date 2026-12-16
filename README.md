@@ -84,7 +84,7 @@ A card whose issue has no run yet says so. A damaged or cut-off log gives the pa
 
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 
-The page follows your system's light or dark setting.
+The page has a neutral, flat look: grey surfaces with 1px borders and small corners, no shadows, small uppercase labels, and the system's sans font for text. Numbers, ids, times, percentages and token counts are in a monospace font so they line up. It follows your system's light or dark setting. One orange accent marks only the focused element and the active tab (**Board** or **History**), and each status keeps one colour everywhere: blue for working, green for done, yellow for needs you, red for failed, grey for queued. If your system asks for reduced motion, nothing on the page moves.
 
 ## Which issues are picked up
 
