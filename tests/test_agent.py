@@ -62,6 +62,25 @@ def test_passes_prompt_schema_model_and_auto_mode_and_runs_in_the_worktree(fake_
     assert Path(run.output["cwd"]).resolve() == worktree.resolve()
 
 
+def test_the_session_waits_for_its_background_subagents_without_a_ceiling(
+    fake_claude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # `claude -p` kills background subagents 10 minutes after the last turn unless this is 0,
+    # and a spec session ends its turns while its ticket subagents still work.
+    monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "600000")
+    monkeypatch.setenv("DSTACK_TEST_INHERITED", "kept")
+    agent = fake_claude(
+        "import os\n"
+        + "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,"
+        " 'structured_output': {'ceiling': os.environ.get('CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'),"
+        " 'inherited': os.environ.get('DSTACK_TEST_INHERITED')}}))"
+    )
+
+    run = agent.run("do it", tmp_path, SCHEMA, model=MODEL, log_path=tmp_path / "run.log")
+
+    assert run.output == {"ceiling": "0", "inherited": "kept"}
+
+
 def test_the_log_keeps_everything_the_session_printed(fake_claude, tmp_path: Path):
     agent = fake_claude(
         "print('{\"type\": \"assistant\"}')\n"
