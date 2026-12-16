@@ -1022,3 +1022,26 @@ def test_a_real_run_refused_at_its_first_request_failed_without_any_work():
     assert diagram["outcome"] == "failed"
     assert stages(diagram) == {"implement": "failed", "review": "skipped", "fix": "skipped"}
     assert nodes(diagram) == [root("implement", "failed"), root("review", "skipped"), root("fix", "skipped")]
+
+
+# ---- Spend and Context fill, on a whole real run as the agent runner wrote it. ----
+# `real-run-whole` is the run `real-run` was cut down from, kept whole: every message
+# with its usage, every event with its time, every session's result. Each assistant
+# message is logged once per content block, all copies carrying the same usage.
+
+
+def spend(diagram: dict[str, Any], node_id: str) -> dict[str, Any]:
+    return next(node for node in diagram["nodes"] if node["id"] == node_id)["spend"]
+
+
+def tokens(spent: dict[str, Any]) -> tuple[int, int, int]:
+    return (spent["input_tokens"], spent["output_tokens"], spent["cache_read_tokens"])
+
+
+def test_a_nodes_tokens_are_those_of_the_messages_it_sent_each_counted_once():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    # The implement session's own two messages before its first skill took over.
+    assert tokens(spend(diagram, "implement")) == (4, 26, 35405)
+    # The standards reviewer's three messages, told apart by the call that started it.
+    assert tokens(spend(diagram, "implement-3")) == (6, 45, 70337)

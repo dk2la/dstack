@@ -35,6 +35,20 @@ class Node(TypedDict):
     # group, named after its first one, and are shown side by side. Only sub-agents
     # have one.
     group: str | None
+    spend: Spend
+
+
+class Spend(TypedDict):
+    """What a node consumed. Tokens are those of the messages it sent itself, so the
+    nodes' tokens add up to the run's. The cost is Claude's API-equivalent figure for a
+    whole session, so only a session has one."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    duration_ms: int | None
+    steps: int
+    cost_usd: float | None
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -109,6 +123,30 @@ class _Stage:
         self.latest_skill: dict[str | None, Node] = {}  # per context
         self.groups: dict[str, list[Node]] = {}  # the latest group of sub-agents, per caller
         self.active: Node | None = None  # the node that last received a command
+        self.tallies: dict[str, _Tally] = {self.root["id"]: _Tally()}  # per node id
+        self.senders: dict[str, _Tally] = {}  # the tally of each message's sender
+
+
+class _Tally:
+    """What a node consumed so far, as read; its Spend is worked out from it."""
+
+    def __init__(self) -> None:
+        # Usage per message: input, output and cache-read tokens. A message is logged
+        # once per content block; the copies carry the same usage, so a message
+        # counts once, with the usage it was last logged with.
+        self.messages: dict[str, tuple[int, int, int]] = {}
+        self.tokens = (0, 0, 0)  # the sum over its messages
+
+    def count(self, message_id: Any, usage: tuple[int, int, int]) -> None:
+        before = (0, 0, 0)
+        if isinstance(message_id, str) and message_id:
+            before = self.messages.get(message_id, before)
+            self.messages[message_id] = usage
+        self.tokens = (
+            self.tokens[0] + usage[0] - before[0],
+            self.tokens[1] + usage[1] - before[1],
+            self.tokens[2] + usage[2] - before[2],
+        )
 
 
 def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
@@ -121,6 +159,18 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "commands": [],
         "ticket": None,
         "group": None,
+        "spend": _no_spend(),
+    }
+
+
+def _no_spend() -> Spend:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "duration_ms": None,
+        "steps": 0,
+        "cost_usd": None,
     }
 
 
@@ -144,6 +194,7 @@ class _Run:
         if stage is None:
             return
         if kind == "assistant":
+            self._message(stage, event)
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
                     self._call(stage, block, event.get("parent_tool_use_id"))
@@ -195,15 +246,39 @@ class _Run:
         if self.stage is not None:
             self._set(self.stage, "running")
 
+    def _message(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """Count an assistant message's tokens for the node that sent it: the one whose
+        commands its calls would be."""
+        message = event.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or not isinstance(usage, dict):
+            return
+        message_id = message.get("id")
+        # A message stays with the node that sent its first block, even when that block
+        # started a skill that takes over.
+        tally = stage.senders.get(message_id) if isinstance(message_id, str) else None
+        if tally is None:
+            tally = stage.tallies[self._caller(stage, event.get("parent_tool_use_id"))["id"]]
+            if isinstance(message_id, str):
+                stage.senders[message_id] = tally
+        tally.count(
+            message_id,
+            (_tokens(usage, "input_tokens"), _tokens(usage, "output_tokens"), _tokens(usage, "cache_read_input_tokens")),
+        )
+
+    def _caller(self, stage: _Stage, parent: Any) -> Node:
+        """The node at work where a call is made: the skill last triggered there; before
+        any skill, the sub-agent the call was made in, or the session itself."""
+        context = parent if isinstance(parent, str) else None
+        return stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
+
     def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:
         """A tool call. A skill or a sub-agent becomes a node; any other call is a
         command of the node that made it."""
         name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
         arguments = arguments if isinstance(arguments, dict) else {}
         context = parent if isinstance(parent, str) else None
-        # The caller is the skill last triggered where the call was made; before any
-        # skill, it is the sub-agent the call was made in, or the session itself.
-        caller = stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
+        caller = self._caller(stage, parent)
         kind: Kind
         if name == SKILL_TOOL:
             kind, label = "skill", arguments.get("skill")
@@ -223,6 +298,7 @@ class _Run:
         if kind == "agent":
             self._group(stage, caller, node)
         stage.nodes.append(node)
+        stage.tallies[node["id"]] = _Tally()
         self.edges.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
@@ -279,7 +355,14 @@ class _Run:
             for node in stage.nodes:
                 waiting = node is stage.root or node["status"] == "running"
                 shown: Status = status if waiting else node["status"]
-                nodes.append({**node, "status": shown, "commands": list(node["commands"])})
+                nodes.append(
+                    {
+                        **node,
+                        "status": shown,
+                        "commands": list(node["commands"]),
+                        "spend": self._spend(stage, node),
+                    }
+                )
             if status == "running" and stage.active is not None:
                 active = {"node": stage.active["id"], "command": stage.active["commands"][-1]}
             stages.append(
@@ -298,6 +381,15 @@ class _Run:
             "active": active,
             "nodes": nodes,
             "edges": list(self.edges),
+        }
+
+    def _spend(self, stage: _Stage, node: Node) -> Spend:
+        input_tokens, output_tokens, cache_read = stage.tallies[node["id"]].tokens
+        return {
+            **_no_spend(),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read,
         }
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
@@ -356,6 +448,12 @@ def _command(tool: str, arguments: dict[str, Any]) -> str:
         if summary:
             return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
     return tool
+
+
+def _tokens(usage: dict[str, Any], key: str) -> int:
+    """A token count from a usage record; 0 when it is missing or not a count."""
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _cut(text: str, limit: int) -> str:
