@@ -790,7 +790,7 @@
   }
 
   function drawDiagram(run, onOpen) {
-    var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
+    var stages = run.stages || [], nodes = run.nodes || [], arrows = run.edges || [];
     // Only a live run has a node at work.
     var active = run.live && run.active ? run.active : null;
     var doing = active && typeof active.command === "string" ? active.command : "";

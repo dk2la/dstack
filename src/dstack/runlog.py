@@ -129,7 +129,8 @@ class _Run:
         self.stages = [_Stage(name) for name in STAGES]
         self.sessions_seen = 0  # sessions seen so far; any beyond the stages there are is ignored
         self.session: str | None = None  # the name of the session being read, if it gave one
-        self.arrows: list[dict[str, str]] = []
+        # "Started" edges: the caller that started a skill or sub-agent, to that node.
+        self.edges: list[dict[str, str]] = []
 
     @property
     def stage(self) -> _Stage | None:
@@ -222,7 +223,7 @@ class _Run:
         if kind == "agent":
             self._group(stage, caller, node)
         stage.nodes.append(node)
-        self.arrows.append({"from": caller["id"], "to": node["id"]})
+        self.edges.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
             if kind == "agent":
@@ -296,7 +297,7 @@ class _Run:
             # The node at work in the stage still running, and what it is doing now.
             "active": active,
             "nodes": nodes,
-            "arrows": list(self.arrows),
+            "edges": list(self.edges),
         }
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
