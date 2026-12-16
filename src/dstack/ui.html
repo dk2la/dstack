@@ -205,6 +205,72 @@
     cursor: pointer;
   }
   .card .open-run:hover, .card .open-run:focus-visible { color: var(--text); }
+  /* ---- The limits: an indicator in the header on every view, and its popover. ---- */
+  #limits-box { position: relative; }
+  #limits {
+    font: 12px/1.5 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    color: var(--muted);
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  #limits:hover, #limits[aria-expanded="true"] { color: var(--text); background: var(--surface); }
+  #limits.warning { color: var(--status-needs-you); border-color: var(--status-needs-you); }
+  #limits.exhausted { color: var(--status-failed); border-color: var(--status-failed); }
+  #limits-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 20;
+    width: min(440px, calc(100vw - 32px));
+    max-height: calc(100vh - 80px);
+    overflow: auto;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    font-size: 13px;
+  }
+  #limits-popover h3 {
+    margin: 12px 0 6px;
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  #limits-popover h3:first-child { margin-top: 0; }
+  #limits-popover .mono { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+  #limits-popover .window { padding: 5px 0; border-top: 1px solid var(--surface); }
+  #limits-popover .window:first-of-type { border-top: 0; }
+  #limits-popover .window-head { display: flex; gap: 10px; align-items: baseline; }
+  #limits-popover .window-name { flex: 1; font-weight: 500; }
+  #limits-popover .window .muted { font-size: 12px; }
+  #limits-popover .warning { color: var(--status-needs-you); }
+  #limits-popover .exhausted { color: var(--status-failed); }
+  #limits-popover .agent {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 12px;
+    width: 100%;
+    padding: 5px 6px;
+    margin: 0 -6px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  #limits-popover .agent:hover { background: var(--surface); }
+  #limits-popover .agent .stage { color: var(--status-working); font-size: 12px; }
+  #limits-popover .source { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
   /* ---- The run view: one run, full screen under the header, at #run=<run id>. ---- */
   body.run-open { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
   body.run-open > main, body.run-open > footer { display: none; }
@@ -416,6 +482,10 @@
   </nav>
   <span class="muted" id="summary">connecting to the watcher…</span>
   <span class="spacer"></span>
+  <div id="limits-box">
+    <button id="limits" type="button" class="normal" aria-expanded="false" aria-controls="limits-popover">limits unknown</button>
+    <div id="limits-popover" role="dialog" aria-label="Claude limits" hidden></div>
+  </div>
   <label class="muted" for="project">Project</label>
   <select id="project"><option value="">all projects</option></select>
 </header>
@@ -555,6 +625,9 @@
   }
 
   function tick() {
+    Array.prototype.forEach.call(document.querySelectorAll(".countdown"), function (shown) {
+      shown.textContent = "(" + untilText(shown.dataset.until) + ")";
+    });
     Array.prototype.forEach.call(document.querySelectorAll(".elapsed"), function (shown) {
       var seconds = Math.round((Date.now() - new Date(shown.dataset.since)) / 1000);
       shown.textContent = isNaN(seconds) ? "" : duration(Math.max(0, seconds));
@@ -1703,6 +1776,164 @@
     render();
   });
 
+  // ---- The limits: the Claude account's Limit windows, as the watcher last read them. ----
+  // The indicator in the header shows the 5-hour and weekly windows; its popover shows
+  // every window, the overage, the agents working now and where the data came from.
+
+  var limitsButton = document.getElementById("limits");
+  var limitsPopover = document.getElementById("limits-popover");
+  var BAR_CELLS = 10;
+  var SHORT_NAMES = { week: "wk" };
+  var LEVEL_NOTES = { warning: "near the limit", exhausted: "limit reached" };
+
+  function limitsOf() {
+    return (board && board.limits) || { source: "unknown", windows: [], level: "normal" };
+  }
+
+  function bar(utilization) {
+    var full = Math.max(0, Math.min(BAR_CELLS, Math.round(utilization / (100 / BAR_CELLS))));
+    return "▓".repeat(full) + "░".repeat(BAR_CELLS - full);
+  }
+
+  function shownPercent(utilization) {
+    return Math.round(utilization) + "%";
+  }
+
+  function hourMinute(stamp) {
+    var time = new Date(stamp);
+    return isNaN(time) ? "" : time.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  // The windows the indicator has room for: the 5-hour and weekly ones, else the first two.
+  function headlineWindows(windows) {
+    var main = windows.filter(function (limit) { return limit.name === "5h" || limit.name === "week"; });
+    return main.length ? main : windows.slice(0, 2);
+  }
+
+  function renderLimits() {
+    var limits = limitsOf();
+    var windows = limits.windows || [];
+    var text = windows.length
+      ? headlineWindows(windows).map(function (limit) {
+        return (SHORT_NAMES[limit.name] || limit.name) + " " + bar(limit.utilization) + " " +
+          shownPercent(limit.utilization);
+      }).join(" · ")
+      : "limits unknown";
+    if (windows.length && limits.source === "log" && limits.read_at) text += " · data from " + hourMinute(limits.read_at);
+    limitsButton.textContent = text;
+    limitsButton.className = windows.length ? limits.level || "normal" : "normal";
+    var note = LEVEL_NOTES[limitsButton.className];
+    limitsButton.setAttribute("aria-label", "Claude limits: " + text + (note ? ", " + note : "") + ". Show details");
+    if (!limitsPopover.hidden) renderLimitsPopover();
+  }
+
+  // Time left until `stamp`, kept current by `tick` like the elapsed times.
+  function countdown(stamp) {
+    var shown = element("span", "countdown");
+    shown.dataset.until = stamp;
+    return shown;
+  }
+
+  function untilText(stamp) {
+    var seconds = Math.round((new Date(stamp) - Date.now()) / 1000);
+    if (isNaN(seconds)) return "";
+    if (seconds <= 0) return "now";
+    var days = Math.floor(seconds / 86400);
+    return "in " + (days ? days + "d " + Math.floor((seconds % 86400) / 3600) + "h" : shortDuration(seconds * 1000));
+  }
+
+  function resetText(stamp) {
+    var time = new Date(stamp);
+    var soon = time - Date.now() < 86400000;
+    return soon ? hourMinute(stamp) : time.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + hourMinute(stamp);
+  }
+
+  function overageText(overage) {
+    if (!overage) return "unknown";
+    var on = overage.status === "allowed" || overage.status === "allowed_warning";
+    if (on) return overage.in_use ? "on, in use" : "on";
+    return "off" + (overage.disabled_reason ? " (" + overage.disabled_reason + ")" : "");
+  }
+
+  function sourceText(limits) {
+    if (limits.source === "unknown" || !(limits.windows || []).length) {
+      return "No data: `claude -p /usage` gave no limits and no run log records any.";
+    }
+    var from = limits.source === "log" ? "the latest rate_limit_event in a run log" : "claude -p /usage";
+    return "Read " + (limits.read_at ? clockTime(limits.read_at) + age(limits.read_at) : "at an unknown time") +
+      " from " + from + ".";
+  }
+
+  function renderLimitsPopover() {
+    var limits = limitsOf();
+    var windows = limits.windows || [];
+    limitsPopover.replaceChildren();
+    limitsPopover.appendChild(element("h3", "", "Limit windows"));
+    if (!windows.length) limitsPopover.appendChild(element("p", "muted", "Limits unknown."));
+    windows.forEach(function (limit) {
+      var row = limitsPopover.appendChild(element("div", "window"));
+      var head = row.appendChild(element("div", "window-head"));
+      head.appendChild(element("span", "window-name", limit.name));
+      head.appendChild(element("span", "mono " + limit.level, bar(limit.utilization) + " " + shownPercent(limit.utilization)));
+      var about = row.appendChild(element("div", "muted"));
+      about.appendChild(element("span", "mono " + limit.level, limit.status));
+      if (limit.resets_at) {
+        about.appendChild(document.createTextNode(" · resets "));
+        about.appendChild(element("span", "mono", resetText(limit.resets_at) + " "));
+        about.appendChild(countdown(limit.resets_at)).className += " mono";
+      }
+    });
+    limitsPopover.appendChild(element("h3", "", "Overage"));
+    limitsPopover.appendChild(element("div", "mono", overageText(limits.overage)));
+
+    limitsPopover.appendChild(element("h3", "", "Working now"));
+    var working = ((board && board.columns) || {}).working || [];
+    if (!working.length) limitsPopover.appendChild(element("p", "muted", "No agent is working."));
+    working.forEach(function (card) {
+      var agent = limitsPopover.appendChild(element("button", "agent"));
+      agent.type = "button";
+      var about = agent.appendChild(element("span"));
+      about.appendChild(element("span", "mono muted", card.repo + " #" + card.number + " "));
+      about.appendChild(document.createTextNode(card.title));
+      if (card.stage) about.appendChild(element("div", "stage", card.stage));
+      agent.appendChild(element("span", "mono", card.context ? "ctx " + percent(card.context.fill) : "ctx —"));
+      agent.addEventListener("click", function () {
+        closeLimits(false);
+        openRun(card.run_id, cardName(card), "No run yet: no agent has started on this issue, so there is no graph to show.");
+      });
+    });
+    limitsPopover.appendChild(element("p", "source", sourceText(limits)));
+    tick();
+  }
+
+  function openLimits() {
+    renderLimitsPopover();
+    limitsPopover.hidden = false;
+    limitsButton.setAttribute("aria-expanded", "true");
+  }
+
+  function closeLimits(refocus) {
+    if (limitsPopover.hidden) return;
+    limitsPopover.hidden = true;
+    limitsButton.setAttribute("aria-expanded", "false");
+    if (refocus) limitsButton.focus({ preventScroll: true });
+  }
+
+  limitsButton.addEventListener("click", function () {
+    if (limitsPopover.hidden) openLimits();
+    else closeLimits(false);
+  });
+  // Esc closes the popover before anything else backs out: the capture phase runs first.
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape" || limitsPopover.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeLimits(true);
+  }, true);
+  document.addEventListener("click", function (event) {
+    if (!limitsPopover.hidden && !event.target.closest("#limits-box")) closeLimits(false);
+  });
+
   function ask(path) {
     return fetch(path, { cache: "no-store" }).then(function (response) {
       if (!response.ok) throw new Error("status " + response.status);
@@ -1731,6 +1962,7 @@
           board = received;
           notice.hidden = true;
           render(); // outside the failure branch: a drawing bug is not a lost watcher
+          renderLimits();
           renderAttempts();
           followIfStarted();
         },
