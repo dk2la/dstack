@@ -119,9 +119,15 @@ def edges(diagram: dict[str, Any]) -> list[tuple[str, str]]:
     return [(edge["from"], edge["to"]) for edge in diagram["edges"]]
 
 
+def command(step: dict[str, Any]) -> str:
+    """A tool call step as one line: the tool, and what it was pointed at."""
+    return f"{step['tool']}: {step['target']}" if step["target"] else step["tool"]
+
+
 def commands(diagram: dict[str, Any]) -> dict[str, list[str]]:
-    """The commands of every node that ran any."""
-    return {n["id"]: n["commands"] for n in diagram["nodes"] if n["commands"]}
+    """The tool calls of every node that made any, one line each."""
+    ran = {n["id"]: [command(s) for s in n["steps"] if s["type"] == "tool"] for n in diagram["nodes"]}
+    return {node: lines for node, lines in ran.items() if lines}
 
 
 def root(stage: str, status: str) -> tuple[str, str, str, str]:
@@ -774,10 +780,10 @@ def test_a_recorded_log_gives_every_nodes_commands(
     assert commands(parse_log(recorded(name), live=live)) == expected
 
 
-def test_every_node_has_a_command_list_even_when_it_ran_nothing():
+def test_every_node_has_a_step_list_even_when_it_did_nothing():
     diagram = parse_log(recorded("failed-agent"))
 
-    assert [node["commands"] for node in diagram["nodes"]] == [[], [], [], [], []]
+    assert [node["steps"] for node in diagram["nodes"]] == [[], [], [], [], []]
 
 
 def call(
@@ -866,7 +872,7 @@ def test_a_command_is_the_tools_name_and_one_line_about_its_input(
     assert commands(parse_log(events(call("t1", tool, arguments)))) == {"implement": [line]}
 
 
-def test_a_call_that_names_no_tool_is_not_a_command():
+def test_a_call_that_names_no_tool_is_not_a_step():
     diagram = parse_log(
         events(call("t1", None, {"command": "ls"}), call("t2", ["Bash"], {}), call("t3", " ", {}))
     )
@@ -874,13 +880,22 @@ def test_a_call_that_names_no_tool_is_not_a_command():
     assert commands(diagram) == {}
 
 
-def test_a_log_cut_anywhere_only_ever_loses_the_last_commands():
-    whole = recorded("implement-review-fix")
-    full = commands(parse_log(whole, live=True))
+def what_happened(diagram: dict[str, Any]) -> dict[str, list[str]]:
+    """Every node's steps, without what can still change while a call waits for its answer."""
+    return {
+        n["id"]: [s["text"] if s["type"] == "message" else command(s) for s in n["steps"]]
+        for n in diagram["nodes"]
+    }
 
-    for end in range(0, len(whole), 97):
-        for node, ran in commands(parse_log(whole[:end], live=True)).items():
-            assert ran == full[node][: len(ran)]
+
+@pytest.mark.parametrize("name, step", [("implement-review-fix", 97), ("spec-run", 4099)])
+def test_a_log_cut_anywhere_only_ever_loses_the_last_steps(name: str, step: int):
+    whole = recorded(name)
+    full = what_happened(parse_log(whole, live=True))
+
+    for end in range(0, len(whole), step):
+        for node, done in what_happened(parse_log(whole[:end], live=True)).items():
+            assert done == full[node][: len(done)]
 
 
 def read_in_pieces(data: bytes, size: int, *, live: bool = False) -> dict[str, Any]:
@@ -950,7 +965,8 @@ def test_the_active_node_is_the_last_one_to_receive_a_command_in_the_running_sta
         live=True,
     )
 
-    assert diagram["active"] == {"node": "implement-1", "command": "Bash: uv run pytest"}
+    assert diagram["active"] == {"node": "implement-1", "step": 0}
+    assert command(steps_of(diagram, "implement-1")[0]) == "Bash: uv run pytest"
 
 
 def test_a_running_stage_whose_nodes_ran_nothing_yet_has_no_active_node():
@@ -964,7 +980,7 @@ def test_the_active_node_moves_to_the_stage_that_is_running():
     command = {**call("t1", "Bash", {"command": "uv run pytest"}), "session_id": "fix-session"}
     data = recorded("implement-review") + events(command)
 
-    assert parse_log(data, live=True)["active"] == {"node": "fix", "command": "Bash: uv run pytest"}
+    assert parse_log(data, live=True)["active"] == {"node": "fix", "step": 0}
 
 
 @pytest.mark.parametrize("name", RECORDINGS)
@@ -1014,7 +1030,7 @@ def test_a_real_log_records_the_commands_run_inside_a_sub_agent():
     each naming the call that started the sub-agent, so a sub-agent has commands."""
     diagram = parse_log(recorded("real-run"))
 
-    ran = {node["id"]: len(node["commands"]) for node in diagram["nodes"] if node["kind"] == "agent"}
+    ran = {node["id"]: len(node["steps"]) for node in diagram["nodes"] if node["kind"] == "agent"}
     assert ran == {"implement-3": 4, "implement-4": 5, "review-1": 6, "review-2": 7}
     assert commands(diagram)["implement-4"][1] == "Bash: git diff HEAD~1...HEAD"
 
@@ -1025,3 +1041,139 @@ def test_a_real_run_refused_at_its_first_request_failed_without_any_work():
     assert diagram["outcome"] == "failed"
     assert stages(diagram) == {"implement": "failed", "review": "skipped", "fix": "skipped"}
     assert nodes(diagram) == [root("implement", "failed"), root("review", "skipped"), root("fix", "skipped")]
+
+
+# ---- Steps: what each node did, in order, for the steps panel. ----
+
+
+def answer(
+    call_id: str, output: object, *, is_error: bool = False, parent: str | None = None
+) -> dict[str, object]:
+    block = {"type": "tool_result", "tool_use_id": call_id, "content": output, "is_error": is_error}
+    return {
+        "type": "user",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {"content": [block]},
+    }
+
+
+def at(event: dict[str, object], timestamp: str) -> dict[str, object]:
+    return {**event, "timestamp": timestamp}
+
+
+def steps_of(diagram: dict[str, Any], node: str) -> list[dict[str, Any]]:
+    return next(n["steps"] for n in diagram["nodes"] if n["id"] == node)
+
+
+def test_a_tool_call_is_a_step_with_its_tool_target_status_duration_and_output():
+    diagram = parse_log(
+        events(
+            at(call("t1", "Bash", {"command": "uv run pytest"}), "2026-12-15T22:51:29.755Z"),
+            at(answer("t1", "3 passed\n"), "2026-12-15T22:51:32.714Z"),
+        )
+    )
+
+    assert steps_of(diagram, "implement") == [
+        {
+            "type": "tool",
+            "tool": "Bash",
+            "target": "uv run pytest",
+            "status": "done",
+            "duration_ms": 2959,
+            "output": "3 passed\n",
+            "trimmed": False,
+        }
+    ]
+
+
+def said(*blocks: dict[str, object], parent: str | None = None) -> dict[str, object]:
+    return {
+        "type": "assistant",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {"content": list(blocks)},
+    }
+
+
+def test_what_the_agent_said_is_a_step_in_order_and_its_thinking_is_not():
+    diagram = parse_log(
+        events(
+            said({"type": "thinking", "thinking": "Hmm.", "signature": ""}),
+            said({"type": "text", "text": "Reading the issue."}),
+            call("t1", "Bash", {"command": "gh issue view 7"}),
+            said({"type": "text", "text": "  "}, {"type": "text", "text": "Now the tests.\nThen code."}),
+            call("t2", "Agent", {"description": "Explore"}),
+            said({"type": "text", "text": "Looking around."}, parent="t2"),
+        )
+    )
+
+    assert [(s["type"], s.get("text") or s.get("tool")) for s in steps_of(diagram, "implement")] == [
+        ("message", "Reading the issue."),
+        ("tool", "Bash"),
+        ("message", "Now the tests.\nThen code."),
+    ]
+    assert steps_of(diagram, "implement-1") == [{"type": "message", "text": "Looking around."}]
+
+
+def test_a_tool_call_answered_with_an_error_failed_and_shows_what_it_said():
+    diagram = parse_log(
+        events(
+            call("t1", "Read", {"file_path": "/work/gone.py"}),
+            answer("t1", [{"type": "text", "text": "File does not exist."}], is_error=True),
+        )
+    )
+
+    assert steps_of(diagram, "implement") == [
+        {
+            "type": "tool",
+            "tool": "Read",
+            "target": "/work/gone.py",
+            "status": "failed",
+            "duration_ms": None,  # the log has no times
+            "output": "File does not exist.",
+            "trimmed": False,
+        }
+    ]
+
+
+def test_a_very_long_output_is_cut_and_marked_trimmed():
+    lines = "".join(f"line {n}\n" for n in range(10_000))
+    diagram = parse_log(events(call("t1", "Bash", {"command": "seq"}), answer("t1", lines)))
+
+    [step] = steps_of(diagram, "implement")
+    assert step["trimmed"] is True
+    assert lines.startswith(step["output"])
+    assert 10_000 < len(step["output"]) < len(lines)
+
+
+def test_a_tool_call_waiting_for_its_answer_is_running_while_the_run_is_live():
+    log = events(call("t1", "Bash", {"command": "uv run pytest"}))
+
+    [step] = steps_of(parse_log(log, live=True), "implement")
+    assert (step["status"], step["output"]) == ("running", None)
+
+
+def test_a_tool_call_never_answered_in_a_run_that_ended_failed():
+    log = events(call("t1", "Bash", {"command": "uv run pytest"}))
+
+    [step] = steps_of(parse_log(log, live=False), "implement")
+    assert step["status"] == "failed"
+
+
+def test_a_real_sub_agent_has_what_it_said_and_ran_with_outputs_and_durations():
+    """The spec run recorded on the e2e repo: ticket #7's sub-agent, in its own words."""
+    diagram = parse_log(recorded("spec-run"))
+
+    said_first, listed, viewed = steps_of(diagram, "implement-1")[:3]
+    assert said_first == {
+        "type": "message",
+        "text": "I'll implement ticket #7 of spec #6. Let me start by understanding the task "
+        "and verifying my worktree setup.",
+    }
+    assert (listed["tool"], listed["target"], listed["status"], listed["duration_ms"]) == (
+        "Bash", "pwd && git branch -a", "done", 210
+    )
+    assert "* worktree-agent-ae348fd48eb2eb137" in listed["output"]
+    assert (viewed["target"], viewed["duration_ms"]) == ("gh issue view 6 -R dk2la/dstack-e2e-test", 1061)
+    assert viewed["output"].startswith("title:\tSpec: more text helpers\n")
