@@ -70,7 +70,13 @@ def page(tmp_path: Path) -> Iterator[Page]:
 
 
 def statuses(run: dict[str, Any]) -> dict[str, str]:
-    return {stage["name"]: stage["status"] for stage in run["stages"]}
+    """The statuses of the agent's sessions' stages."""
+    return {stage["name"]: stage["status"] for stage in run["stages"][:3]}
+
+
+def after_agent(run: dict[str, Any]) -> list[str]:
+    """The statuses of the stages that follow the sessions: push + PR, CI, merge, release PR."""
+    return [stage["status"] for stage in run["stages"][3:]]
 
 
 def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
@@ -404,3 +410,34 @@ def test_a_log_that_was_replaced_by_a_longer_one_is_read_from_its_start(page: Pa
 
     whole = page.run(page.log(DEMO, 8, "20261212-100000", "implement-review-fix"))
     assert page.run(run_id)["nodes"] == whole["nodes"]
+
+
+# -- the whole path: what follows the agent's sessions --------------------------
+
+
+def test_a_run_has_every_stage_of_the_whole_path_in_order(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+
+    run = page.run(run_id)
+
+    assert [stage["title"] for stage in run["stages"]] == [
+        "implement", "PR review", "fix", "push + PR", "CI", "merge", "release PR"
+    ]  # fmt: skip
+
+
+def test_what_follows_the_agent_is_pending_while_a_run_with_nothing_known_of_it_is_live(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["pending"] * 4
+
+
+def test_what_follows_the_agent_is_skipped_once_a_run_with_nothing_known_of_it_has_ended(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["skipped"] * 4
