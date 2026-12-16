@@ -107,7 +107,8 @@ def recorded(name: str) -> bytes:
 
 
 def stages(diagram: dict[str, Any]) -> dict[str, str]:
-    return {stage["name"]: stage["status"] for stage in diagram["stages"]}
+    """The statuses of the agent's sessions' stages."""
+    return {stage["name"]: stage["status"] for stage in diagram["stages"][:3]}
 
 
 def nodes(diagram: dict[str, Any]) -> list[tuple[str, str, str, str]]:
@@ -380,10 +381,12 @@ def test_every_node_says_which_stage_it_belongs_to():
     ]
 
 
-def test_a_stage_names_its_root_node():
+def test_a_session_stage_names_its_root_node_and_the_stages_after_the_sessions_have_none():
     diagram = parse_log(recorded("implement-review"))
 
-    assert [stage["root"] for stage in diagram["stages"]] == ["implement", "review", "fix"]
+    assert [stage["root"] for stage in diagram["stages"]] == [
+        "implement", "review", "fix", None, None, None, None
+    ]  # fmt: skip
 
 
 def test_a_log_cut_anywhere_never_raises_and_only_ever_loses_the_tail():
@@ -519,7 +522,7 @@ def test_critical_findings_that_never_reached_a_fix_failed_the_run():
 def test_the_review_stage_is_titled_as_the_pr_review():
     diagram = parse_log(recorded("implement-review"))
 
-    assert [stage["title"] for stage in diagram["stages"]] == ["implement", "PR review", "fix"]
+    assert [stage["title"] for stage in diagram["stages"]][:3] == ["implement", "PR review", "fix"]
 
 
 def test_findings_in_an_implement_answer_do_not_count_when_a_separate_review_followed():
