@@ -614,3 +614,32 @@ def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
 
     # The fix session's last message, over the window its result reports.
     assert card["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+
+
+def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
+    page.github.add(DEMO, make_issue(17, labels=("agent-in-progress",)))
+    page.log(DEMO, 17, "real-run-whole", lines=40)
+    [early] = page.column("working")
+
+    page.log(DEMO, 17, "real-run-whole")
+    [late] = page.column("working")
+
+    assert early["context"] != late["context"]
+    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+
+
+def test_a_working_card_without_a_run_has_no_context_fill(page: Page):
+    page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
+
+    [card] = page.column("working")
+
+    assert card["context"] is None
+
+
+def test_only_working_cards_carry_a_context_fill(page: Page):
+    page.github.add(DEMO, make_issue(17, labels=("agent-done",)))
+    page.log(DEMO, 17, "real-run-whole")
+
+    [card] = page.column("done")
+
+    assert card["run_id"] is not None and card["context"] is None
