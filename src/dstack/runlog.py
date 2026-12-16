@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
@@ -289,7 +289,7 @@ class _Run:
         if name not in self.after or status not in STATUSES:
             return
         known = self.after[name][1]
-        self.after[name] = (status, url if isinstance(url, str) and url else known)
+        self.after[name] = (cast(Status, status), url if isinstance(url, str) and url else known)
 
     def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
@@ -299,7 +299,9 @@ class _Run:
         only, so a log can be read on after a diagram of it was asked for."""
         recorded: list[tuple[str, Status, str | None]] = [
             (stage.name, stage.status, None) for stage in self.stages
-        ] + [(name, status, url) for name, (status, url) in self.after.items()]
+        ]
+        for name, (status, url) in self.after.items():
+            recorded.append((name, status, url))
         shown = _shown([status for _, status, _ in recorded], live)
         stages: list[dict[str, Any]] = []
         nodes: list[Node] = []
