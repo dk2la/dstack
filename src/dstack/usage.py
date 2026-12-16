@@ -22,6 +22,10 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Source = Literal["/usage", "log", "unknown"]
+# How a Limit window is shown: normal, warning (`allowed_warning` or 90% and up) or
+# exhausted (`rejected` or 100%).
+Level = Literal["normal", "warning", "exhausted"]
+_LEVELS: tuple[Level, ...] = ("normal", "warning", "exhausted")
 
 USAGE_TIMEOUT_SECONDS = 30
 
@@ -51,6 +55,14 @@ class LimitWindow:
     resets_at: float | None  # seconds since the epoch, when it could be read
     status: str  # "allowed", "allowed_warning" or "rejected"
 
+    @property
+    def level(self) -> Level:
+        if self.status == "rejected" or self.utilization >= 100:
+            return "exhausted"
+        if self.status == "allowed_warning" or self.utilization >= 90:
+            return "warning"
+        return "normal"
+
 
 @dataclass(frozen=True)
 class Overage:
@@ -73,6 +85,11 @@ class Limits:
     @property
     def known(self) -> bool:
         return self.source != "unknown"
+
+    @property
+    def level(self) -> Level:
+        """The worst of the windows' levels: what the indicator's colour says."""
+        return _LEVELS[max((_LEVELS.index(window.level) for window in self.windows), default=0)]
 
 
 UNKNOWN = Limits()

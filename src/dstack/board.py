@@ -25,6 +25,7 @@ from dstack.github import (
 from dstack.runs import Runs, current_stage
 from dstack.spec_progress import SpecProgress
 from dstack.tasks import Task, queued_tasks
+from dstack.usage import UNKNOWN, Limits
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -72,7 +73,9 @@ class Board:
         github: GitHubReader,
         runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
+        limits: Callable[[], Limits] = lambda: UNKNOWN,
     ) -> None:
+        """`limits` gives the Claude account's Limit windows as the watcher last read them."""
         self._config = config
         self._github = github
         # Where the run logs are; without it no card has a run.
@@ -85,6 +88,8 @@ class Board:
         self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
         self._repo_refreshed_at: dict[str, str] = {}
         self._refreshed_at: str | None = None
+        self._read_limits = limits
+        self._limits = UNKNOWN  # as of the last refresh
         self._snapshot = self._build()
 
     def snapshot(self) -> dict[str, Any]:
@@ -99,6 +104,10 @@ class Board:
         once the snapshot is in place, for the watcher's hook to report.
         """
         bug: Exception | None = None
+        try:
+            self._limits = self._read_limits()
+        except Exception:  # noqa: BLE001 - the limits are only shown
+            self._limits = UNKNOWN
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
@@ -225,7 +234,39 @@ class Board:
             ],
             "refreshed_at": self._refreshed_at,
             "columns": columns,
+            "limits": _limits(self._limits),
         }
+
+
+def _stamp(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _limits(limits: Limits) -> dict[str, Any]:
+    """The Limit windows as the page shows them: in the header indicator and its popover."""
+    overage = limits.overage
+    return {
+        "source": limits.source,  # "/usage", "log" or "unknown"
+        "read_at": _stamp(limits.read_at),
+        "level": limits.level,  # the worst window's: "normal", "warning" or "exhausted"
+        "windows": [
+            {
+                "name": window.name,
+                "utilization": window.utilization,
+                "resets_at": _stamp(window.resets_at),
+                "status": window.status,
+                "level": window.level,
+            }
+            for window in limits.windows
+        ],
+        "overage": None if overage is None else {
+            "status": overage.status,
+            "disabled_reason": overage.disabled_reason,
+            "in_use": overage.in_use,
+        },
+    }  # fmt: skip
 
 
 def _card(

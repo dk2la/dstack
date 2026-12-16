@@ -17,6 +17,7 @@ from dstack.github import Issue
 from dstack.pipeline import Outcome
 from dstack.tasks import Task
 from dstack.ui import UiServer
+from dstack.usage import LimitWindow, Limits, Overage, UsageReader
 from dstack.watcher import Watcher
 from dstack.workspace import branch_name
 
@@ -33,9 +34,12 @@ class Page:
         self.github = FakeGitHub()
         self.time = datetime(2026, 12, 12, 10, 0, 0, tzinfo=UTC)
         self.runs = folder / "runs"
+        # The Limit windows the watcher last read; the board shows whatever they are.
+        self.limits = Limits()
         self.board = Board(
-            Config(repos=[DEMO, OTHER]), self.github, self.runs, now=lambda: self.time
-        )
+            Config(repos=[DEMO, OTHER]), self.github, self.runs, now=lambda: self.time,
+            limits=lambda: self.limits,
+        )  # fmt: skip
         self.server = UiServer(self.board, port=0)
         self.server.start()
 
@@ -604,6 +608,66 @@ def test_a_single_issue_card_has_no_ticket_count(page: Page):
     [card] = page.column("working")
 
     assert (card["tickets"], card["merged"]) == (None, None)
+
+
+# What `claude -p /usage` answers, trimmed.
+USAGE_TEXT = """Current session: 33% used · resets 3:20am (UTC)
+Current week (all models): 92% used · resets Dec 21 at 1am (UTC)
+
+What's contributing to your usage?
+"""
+NOW = datetime(2026, 12, 15, 23, 50, tzinfo=UTC).timestamp()
+
+
+def test_a_watcher_pass_puts_the_limits_it_read_on_the_board(page: Page, tmp_path: Path):
+    def fake_claude() -> str:  # the `/usage` answer, without running Claude
+        return USAGE_TEXT
+
+    usage = UsageReader(page.runs, usage=fake_claude, clock=lambda: NOW)
+    config = Config(repos=[DEMO, OTHER])
+    board = Board(config, page.github, page.runs, limits=lambda: watcher.limits)
+    watcher = Watcher(
+        config, page.github, FakeWorkspace(tmp_path), FakeAgent(),
+        lambda repo, task: Outcome(repo, task.issue, "done", "ok", tmp_path / "log"),
+        FakeNotifier(), on_pass_end=board.refresh, usage=usage.read,
+    )  # fmt: skip
+
+    watcher.poll()
+    limits = board.snapshot()["limits"]
+
+    assert limits["source"] == "/usage"
+    assert limits["read_at"] == "2026-12-15T23:50:00Z"
+    assert limits["windows"] == [
+        {"name": "5h", "utilization": 33.0, "resets_at": "2026-12-16T03:20:00Z",
+         "status": "allowed", "level": "normal"},
+        {"name": "week", "utilization": 92.0, "resets_at": "2026-12-21T01:00:00Z",
+         "status": "allowed_warning", "level": "warning"},
+    ]  # fmt: skip
+    assert limits["level"] == "warning"
+    assert limits["overage"] is None
+
+
+def test_before_any_reading_the_limits_are_unknown(page: Page):
+    for board in (page.read(), page.refreshed()):
+        assert board["limits"] == {
+            "source": "unknown", "read_at": None, "level": "normal", "windows": [], "overage": None,
+        }  # fmt: skip
+
+
+def test_limits_from_a_log_say_when_they_are_from_and_carry_the_overage(page: Page):
+    page.limits = Limits(
+        (LimitWindow("5h", 100.0, None, "allowed"), LimitWindow("week", 40.0, None, "rejected")),
+        Overage("rejected", "out_of_credits", False),
+        datetime(2026, 12, 15, 21, 5, tzinfo=UTC).timestamp(),
+        "log",
+    )
+
+    limits = page.refreshed()["limits"]
+
+    assert (limits["source"], limits["read_at"]) == ("log", "2026-12-15T21:05:00Z")
+    assert [window["level"] for window in limits["windows"]] == ["exhausted", "exhausted"]
+    assert limits["level"] == "exhausted"
+    assert limits["overage"] == {"status": "rejected", "disabled_reason": "out_of_credits", "in_use": False}
 
 
 def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
