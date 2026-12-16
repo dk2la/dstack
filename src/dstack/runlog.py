@@ -420,7 +420,7 @@ class _Run:
                 caller["steps"].append(step)
                 stage.active = caller
                 if isinstance(call_id, str):
-                    stage.waiting[call_id] = (step, _time(event))
+                    stage.waiting[call_id] = (step, stamp_time(event.get("timestamp")))
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
@@ -465,7 +465,7 @@ class _Run:
         if waiting is not None:
             step, called = waiting
             step["status"] = "failed" if block.get("is_error") else "done"
-            answered = _time(event)
+            answered = stamp_time(event.get("timestamp"))
             if called is not None and answered is not None:
                 step["duration_ms"] = max(0, round((answered - called).total_seconds() * 1000))
             output = _text(block.get("content"))
@@ -741,28 +741,9 @@ def _context_windows(model_usage: Any) -> dict[str, int]:
     return found
 
 
-def _event_ms(event: dict[str, Any]) -> float | None:
-    """When an event was logged, in milliseconds since the epoch, if it says: a message
-    by its `timestamp`, any other event by the time the agent runner wrote it."""
-    for key in ("timestamp", "written_at"):
-        stamp = event.get(key)
-        if isinstance(stamp, str):
-            try:
-                return datetime.fromisoformat(stamp).timestamp() * 1000
-            except (ValueError, OverflowError, OSError):
-                continue
-    return None
-
-
-def _tokens(usage: dict[str, Any], key: str) -> int:
-    """A token count from a usage record; 0 when it is missing or not a count."""
-    value = usage.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
-def _time(event: dict[str, Any]) -> datetime | None:
-    """When `event` was written, if it says."""
-    stamp = event.get("timestamp")
+def stamp_time(stamp: Any) -> datetime | None:
+    """An ISO 8601 time from a log, such as `2026-12-15T22:51:29.755Z`; None when it is
+    not one, or names no zone."""
     if not isinstance(stamp, str):
         return None
     try:
@@ -770,6 +751,22 @@ def _time(event: dict[str, Any]) -> datetime | None:
     except ValueError:
         return None
     return moment if moment.tzinfo is not None else None
+
+
+def _event_ms(event: dict[str, Any]) -> float | None:
+    """When an event was logged, in milliseconds since the epoch, if it says: a message
+    by its `timestamp`, any other event by the time the agent runner wrote it."""
+    for key in ("timestamp", "written_at"):
+        moment = stamp_time(event.get(key))
+        if moment is not None:
+            return moment.timestamp() * 1000
+    return None
+
+
+def _tokens(usage: dict[str, Any], key: str) -> int:
+    """A token count from a usage record; 0 when it is missing or not a count."""
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _cut(text: str, limit: int) -> str:

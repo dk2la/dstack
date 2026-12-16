@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from dstack.runlog import stamp_time
+
 Source = Literal["/usage", "log", "unknown"]
 # What Claude reports of a Limit window, or of overage, in a `rate_limit_event`.
 ReportedStatus = Literal["allowed", "allowed_warning", "rejected"]
@@ -318,7 +320,8 @@ def _from_event(raw: bytes, modified: float) -> Limits | None:
     # The status line's order: the 5-hour window, then the week, then the rest.
     order = list(_LOG_WINDOWS.values())
     windows.sort(key=lambda w: order.index(w.name) if w.name in order else len(order))
-    written = _written_at(event) or modified
+    logged = stamp_time(event.get("written_at"))
+    written = logged.timestamp() if logged is not None else modified
     overage = None
     if (overage_status := _reported(info.get("overageStatus"))) is not None:
         reason = info.get("overageDisabledReason")
@@ -329,16 +332,6 @@ def _from_event(raw: bytes, modified: float) -> Limits | None:
             written,
         )
     return Limits(tuple(windows), overage, written, "log")
-
-
-def _written_at(event: dict[str, Any]) -> float | None:
-    stamp = event.get("written_at")
-    if not isinstance(stamp, str):
-        return None
-    try:
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
 
 
 def status_line(limits: Limits, now: float, zone: tzinfo | None = None) -> str:
