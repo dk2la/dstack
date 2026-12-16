@@ -32,7 +32,9 @@ AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its curr
 DEFAULT_CONTEXT_WINDOW = 1_000_000
 SYNTHETIC_MODEL = "<synthetic>"  # what Claude Code names a message it made up itself
 LABEL_LIMIT = 80
-COMMAND_LIMIT = 160
+TARGET_LIMIT = 160
+# How much of a tool's output a step keeps; past it, the output is cut and marked trimmed.
+OUTPUT_LIMIT = 20_000
 # The argument that says what a command did, the first one a call has: the shell
 # command, the file, the search pattern.
 SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path", "query", "url")
@@ -40,6 +42,29 @@ SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path",
 Diagram = dict[str, Any]
 Status = Literal["pending", "running", "done", "failed", "skipped"]
 Kind = Literal["session", "skill", "agent"]
+StepStatus = Literal["running", "done", "failed"]
+
+
+class ToolStep(TypedDict):
+    """A tool call a node made, other than starting a skill or a sub-agent."""
+
+    type: Literal["tool"]
+    tool: str
+    target: str | None  # what the call was pointed at, one line: the command, the file
+    status: StepStatus  # running until the call is answered
+    duration_ms: int | None  # from the call to its answer, when the log has both times
+    output: str | None  # what the tool answered, None until it has
+    trimmed: bool  # whether `output` was cut at OUTPUT_LIMIT
+
+
+class MessageStep(TypedDict):
+    """What the agent said. Its thinking is not a step."""
+
+    type: Literal["message"]
+    text: str
+
+
+Step = ToolStep | MessageStep
 
 
 class Node(TypedDict):
@@ -48,7 +73,7 @@ class Node(TypedDict):
     kind: Kind
     label: str
     status: Status
-    commands: list[str]  # what it ran, in order, one short line each
+    steps: list[Step]  # what it did, in order
     ticket: int | None  # the spec's ticket a sub-agent built or merged
     # Sub-agents started together by one caller and at work at the same time share a
     # group, named after its first one, and are shown side by side. Only sub-agents
@@ -58,15 +83,6 @@ class Node(TypedDict):
     # How full its context is: only sessions and sub-agents have a context of their own,
     # and only once they have sent a message.
     context: ContextFill | None
-
-
-class ContextFill(TypedDict):
-    """The input, cache-read and cache-creation tokens of the last message sent in a
-    context, over the model's context window; `fill` is the share, from 0 to 1."""
-
-    tokens: int
-    window: int
-    fill: float
 
 
 class Spend(TypedDict):
@@ -80,6 +96,15 @@ class Spend(TypedDict):
     duration_ms: int | None
     steps: int
     cost_usd: float | None
+
+
+class ContextFill(TypedDict):
+    """The input, cache-read and cache-creation tokens of the last message sent in a
+    context, over the model's context window; `fill` is the share, from 0 to 1."""
+
+    tokens: int
+    window: int
+    fill: float
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -155,7 +180,9 @@ class _Stage:
         self.background: set[str] = set()
         self.latest_skill: dict[str | None, Node] = {}  # per context
         self.groups: dict[str, list[Node]] = {}  # the latest group of sub-agents, per caller
-        self.active: Node | None = None  # the node that last received a command
+        # The tool calls waiting for their answer, with the time each was made.
+        self.waiting: dict[str, tuple[ToolStep, datetime | None]] = {}
+        self.active: Node | None = None  # the node that last received a step
         self.tallies: dict[str, _Tally] = {self.root["id"]: _Tally()}  # per node id
         self.senders: dict[str, _Tally] = {}  # the tally of each message's sender
 
@@ -203,7 +230,7 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "kind": kind,
         "label": label,
         "status": status,
-        "commands": [],
+        "steps": [],
         "ticket": None,
         "group": None,
         "spend": _no_spend(),
@@ -251,14 +278,16 @@ class _Run:
             return
         self._touch(stage, event)
         if kind == "assistant":
-            self._message(stage, event)
+            self._usage(stage, event)
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
-                    self._call(stage, block, event.get("parent_tool_use_id"), _time(event))
+                    self._call(stage, block, event)
+                elif block.get("type") == "text":
+                    self._message(stage, block, event)
         elif kind == "user":
             for block in _blocks(event):
                 if block.get("type") == "tool_result":
-                    self._result(stage, block)
+                    self._result(stage, block, event)
         elif kind == "system":
             self._task(stage, event)
         elif kind == "result":
@@ -308,24 +337,32 @@ class _Run:
         if self.stage is not None:
             self._set(self.stage, "running")
 
+    def _caller(self, stage: _Stage, event: dict[str, Any]) -> tuple[str | None, Node]:
+        """Where `event` happened (the sub-agent's call id, or None for the main session)
+        and the node it belongs to: the skill last triggered there; before any skill, the
+        sub-agent it happened in, or the session itself."""
+        parent = event.get("parent_tool_use_id")
+        context = parent if isinstance(parent, str) else None
+        return context, stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
+
     def _touch(self, stage: _Stage, event: dict[str, Any]) -> None:
         """Note the event's time on the nodes at work where it happened: the session, the
-        sub-agent it came from, and the node whose command or message it is."""
-        at = _time(event)
+        sub-agent it came from, and the node whose step or message it is."""
+        at = _event_ms(event)
         if at is None:
             return
         stage.tallies[stage.root["id"]].touch(at)
         if event.get("type") not in ("assistant", "user"):
             return
-        context = event.get("parent_tool_use_id")
-        agent = stage.agents.get(context) if isinstance(context, str) else None
+        context, node = self._caller(stage, event)
+        agent = stage.agents.get(context) if context is not None else None
         if agent is not None:
             stage.tallies[agent["id"]].touch(at)
-        stage.tallies[self._caller(stage, context)["id"]].touch(at)
+        stage.tallies[node["id"]].touch(at)
 
-    def _message(self, stage: _Stage, event: dict[str, Any]) -> None:
-        """Count an assistant message's tokens for the node that sent it: the one whose
-        commands its calls would be."""
+    def _usage(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """Count an assistant message's tokens for the node that sent it, the one its
+        steps belong to, and note how full its context is."""
         message = event.get("message")
         usage = message.get("usage") if isinstance(message, dict) else None
         if not isinstance(message, dict) or not isinstance(usage, dict):
@@ -335,7 +372,7 @@ class _Run:
         # started a skill that takes over.
         tally = stage.senders.get(message_id) if isinstance(message_id, str) else None
         if tally is None:
-            tally = stage.tallies[self._caller(stage, event.get("parent_tool_use_id"))["id"]]
+            tally = stage.tallies[self._caller(stage, event)[1]["id"]]
             if isinstance(message_id, str):
                 stage.senders[message_id] = tally
         input_tokens, cache_read = _tokens(usage, "input_tokens"), _tokens(usage, "cache_read_input_tokens")
@@ -348,19 +385,12 @@ class _Run:
             filled = input_tokens + cache_read + _tokens(usage, "cache_creation_input_tokens")
             stage.tallies[owner["id"]].context = (filled, model)
 
-    def _caller(self, stage: _Stage, parent: Any) -> Node:
-        """The node at work where a call is made: the skill last triggered there; before
-        any skill, the sub-agent the call was made in, or the session itself."""
-        context = parent if isinstance(parent, str) else None
-        return stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
-
-    def _call(self, stage: _Stage, block: dict[str, Any], parent: Any, at: float | None) -> None:
+    def _call(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
         """A tool call. A skill or a sub-agent becomes a node; any other call is a
-        command of the node that made it."""
+        step of the node that made it."""
         name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
         arguments = arguments if isinstance(arguments, dict) else {}
-        context = parent if isinstance(parent, str) else None
-        caller = self._caller(stage, parent)
+        context, caller = self._caller(stage, event)
         kind: Kind
         if name == SKILL_TOOL:
             kind, label = "skill", arguments.get("skill")
@@ -368,8 +398,11 @@ class _Run:
             kind, label = "agent", arguments.get("description") or arguments.get("subagent_type")
         else:
             if isinstance(name, str) and name.strip():
-                caller["commands"].append(_command(name, arguments))
+                step = _tool_step(name, arguments)
+                caller["steps"].append(step)
                 stage.active = caller
+                if isinstance(call_id, str):
+                    stage.waiting[call_id] = (step, _time(event))
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
@@ -381,7 +414,7 @@ class _Run:
             self._group(stage, caller, node)
         stage.nodes.append(node)
         stage.tallies[node["id"]] = _Tally()
-        stage.tallies[node["id"]].touch(at)
+        stage.tallies[node["id"]].touch(_event_ms(event))
         self.edges.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
@@ -389,6 +422,14 @@ class _Run:
                 stage.agents[call_id] = node
         if kind == "skill":
             stage.latest_skill[context] = node
+
+    def _message(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
+        """What the agent said: a step of the node it was said in."""
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            _, node = self._caller(stage, event)
+            node["steps"].append({"type": "message", "text": text.strip()})
+            stage.active = node
 
     def _group(self, stage: _Stage, caller: Node, node: Node) -> None:
         """Put a new sub-agent beside its caller's latest ones while all of them are still
@@ -400,8 +441,17 @@ class _Run:
             group = stage.groups[caller["id"]] = [node]
         node["group"] = group[0]["id"]
 
-    def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
+    def _result(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
         call_id = block.get("tool_use_id")
+        waiting = stage.waiting.pop(call_id, None) if isinstance(call_id, str) else None
+        if waiting is not None:
+            step, called = waiting
+            step["status"] = "failed" if block.get("is_error") else "done"
+            answered = _time(event)
+            if called is not None and answered is not None:
+                step["duration_ms"] = max(0, round((answered - called).total_seconds() * 1000))
+            output = _text(block.get("content"))
+            step["output"], step["trimmed"] = output[:OUTPUT_LIMIT], len(output) > OUTPUT_LIMIT
         node = stage.by_call.get(call_id) if isinstance(call_id, str) else None
         if node is not None and call_id not in stage.background:
             node["status"] = "failed" if block.get("is_error") else "done"
@@ -446,22 +496,23 @@ class _Run:
         shown = _shown([status for _, status, _ in recorded], live)
         stages: list[dict[str, Any]] = []
         nodes: list[Node] = []
-        active: dict[str, str] | None = None
+        active: dict[str, Any] | None = None
         for stage, status in zip(self.stages, shown):
             for node in stage.nodes:
                 waiting = node is stage.root or node["status"] == "running"
                 node_status: Status = status if waiting else node["status"]
+                steps = [_step_shown(step, status) for step in node["steps"]]
                 nodes.append(
                     {
                         **node,
                         "status": node_status,
-                        "commands": list(node["commands"]),
+                        "steps": steps,
                         "spend": self._spend(stage, node),
                         "context": _context(stage, stage.tallies[node["id"]]),
                     }
                 )
             if status == "running" and stage.active is not None:
-                active = {"node": stage.active["id"], "command": stage.active["commands"][-1]}
+                active = {"node": stage.active["id"], "step": len(stage.active["steps"]) - 1}
         roots = {stage.name: stage.root["id"] for stage in self.stages}
         durations = {stage.name: stage.duration_ms for stage in self.stages}
         for (name, _, url), status in zip(recorded, shown):
@@ -500,7 +551,7 @@ class _Run:
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read,
             "duration_ms": tally.span_ms() if duration is None else duration,
-            "steps": len(node["commands"]),
+            "steps": len(node["steps"]),
             "cost_usd": stage.cost_usd if node is stage.root else None,
         }
 
@@ -567,20 +618,47 @@ def _shown(statuses: list[Status], live: bool) -> list[Status]:
     return shown
 
 
+def _step_shown(step: Step, stage_status: Status) -> Step:
+    """A copy of `step` as of now: a call still waiting for its answer once its session
+    is no longer at work was interrupted."""
+    if step["type"] == "tool" and step["status"] == "running" and stage_status != "running":
+        return {**step, "status": "failed"}
+    return cast(Step, dict(step))
+
+
 def _any(findings: Any) -> bool:
     """Whether a findings list from a session holds any finding."""
     return isinstance(findings, list) and any(str(item).strip() for item in findings)
 
 
-def _command(tool: str, arguments: dict[str, Any]) -> str:
-    """One short line for a command: the tool's name and what it was pointed at."""
-    tool = _cut(_one_line(tool), LABEL_LIMIT)
+def _tool_step(tool: str, arguments: dict[str, Any]) -> ToolStep:
+    """A call to `tool`, waiting for its answer: the tool's name and what it was pointed at."""
+    target = None
     for key in SUMMARY_ARGUMENTS:
         value = arguments.get(key)
         summary = _one_line(value) if isinstance(value, str) else ""
         if summary:
-            return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
-    return tool
+            target = _cut(summary, TARGET_LIMIT)
+            break
+    return {
+        "type": "tool",
+        "tool": _cut(_one_line(tool), LABEL_LIMIT),
+        "target": target,
+        "status": "running",
+        "duration_ms": None,
+        "output": None,
+        "trimmed": False,
+    }
+
+
+def _text(content: Any) -> str:
+    """A tool's answer as text: a string, or the text of a list of content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [block.get("text") for block in content if isinstance(block, dict)]
+        return "\n".join(part for part in parts if isinstance(part, str))
+    return ""
 
 
 def _total(nodes: list[Node]) -> Spend:
@@ -636,8 +714,9 @@ def _windows(usage: Any) -> dict[str, int]:
     return windows
 
 
-def _time(event: dict[str, Any]) -> float | None:
-    """When an event was logged, in milliseconds since the epoch, if it says."""
+def _event_ms(event: dict[str, Any]) -> float | None:
+    """When an event was logged, in milliseconds since the epoch, if it says: a message
+    by its `timestamp`, any other event by the time the agent runner wrote it."""
     for key in ("timestamp", "written_at"):
         stamp = event.get(key)
         if isinstance(stamp, str):
@@ -652,6 +731,18 @@ def _tokens(usage: dict[str, Any], key: str) -> int:
     """A token count from a usage record; 0 when it is missing or not a count."""
     value = usage.get(key)
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _time(event: dict[str, Any]) -> datetime | None:
+    """When `event` was written, if it says."""
+    stamp = event.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 def _cut(text: str, limit: int) -> str:

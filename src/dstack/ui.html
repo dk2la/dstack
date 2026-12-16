@@ -290,11 +290,66 @@
   }
   #node-panel-title { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
   #node-panel-title .count { display: block; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
-  #node-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
-  #node-panel-body p { margin: 0; }
-  #node-panel-body ol { margin: 0; padding-left: 2.4em; font-size: 12.5px; color: var(--muted); }
-  #node-panel-body li { padding: 1px 0; }
-  #node-panel-body code { font-family: var(--font-mono); color: var(--text); overflow-wrap: anywhere; }
+  #node-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 0; }
+  #node-panel-body > p { margin: 0; padding: 4px 16px; }
+  /* The steps: tool calls that expand to their output, and what the agent said. */
+  #steps { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
+  #steps > li { border-left: 2px solid transparent; }
+  #steps > li.current { border-left-color: var(--status-working); background: var(--surface); }
+  #steps .step-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    width: 100%;
+    padding: 4px 16px 4px 14px;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  #steps .step-head:hover { background: var(--surface); }
+  #steps .icon { flex-shrink: 0; width: 1em; font-family: var(--font-mono); text-align: center; color: var(--status); }
+  #steps .s-running { --status: var(--status-working); }
+  #steps .s-done { --status: var(--status-done); }
+  #steps .s-failed { --status: var(--status-failed); }
+  #steps .call { flex: 1; min-width: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
+  #steps .call .target { color: var(--muted); }
+  #steps .took, #steps .now {
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  #steps .now { color: var(--status-working); text-transform: uppercase; letter-spacing: 0.04em; }
+  #steps .message { padding: 6px 16px 6px 14px; }
+  #steps .message .said { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #steps .message .said:focus-visible { outline-offset: 3px; }
+  #steps .output { margin: 2px 16px 8px 36px; }
+  #steps pre {
+    margin: 0;
+    padding: 6px 8px;
+    max-height: none;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    font: 11.5px/1.45 var(--font-mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #steps .output-foot { display: flex; gap: 10px; align-items: baseline; margin-top: 4px; font-size: 11.5px; color: var(--muted); }
+  #steps .output-foot button {
+    padding: 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  #steps .trimmed { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; }
   /* The graph's colours are the page's: one per status, from the variables above. */
   #graph .s-running { --status: var(--status-working); }
   #graph .s-done { --status: var(--status-done); }
@@ -994,7 +1049,7 @@
     var graph = runGraph(run);
     // Only a live run has a node at work.
     var active = run.live && run.active && graph.byId[run.active.node] ? run.active : null;
-    var doing = active && typeof active.command === "string" ? active.command : "";
+    var doing = active ? stepLine(currentStep(graph.byId[active.node], active)) : "";
     function heightOf(node) {
       return NODE_H + (active && active.node === node.id && doing ? DOING_H : 0);
     }
@@ -1208,6 +1263,7 @@
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       openNodePanel(id);
+      focusFirstStep();
       return;
     }
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].indexOf(event.key) < 0) return;
@@ -1216,7 +1272,7 @@
     if (next) focusOn(next, true);
   });
 
-  // ---- The node panel: what an opened node did, beside the graph. ----
+  // ---- The node panel: what an opened node did, step by step, beside the graph. ----
 
   // What the panel says of a stage with no session: the pull request it is about, if any.
   function stageNote(node) {
@@ -1226,21 +1282,178 @@
     return note;
   }
 
-  // Fill the panel for `node`: its title, and the list of what it ran.
+  var OUTPUT_LINES = 40; // the lines of a tool's output shown before "show all"
+  var STEP_ICONS = { running: "●", done: "✓", failed: "✗" };
+  var STEP_STATUS = { running: "running", done: "done", failed: "failed" };
+  // What the reader opened in the panel, per node and step index (steps only ever
+  // grow at the end, so an index keeps naming the same step): "open" for the first
+  // lines of the output, "all" for all of it. Kept while a live run is redrawn.
+  var expanded = {};
+
+  function stepsOf(node) {
+    return node && Array.isArray(node.steps) ? node.steps.filter(function (step) {
+      return step && (step.type === "tool" || step.type === "message");
+    }) : [];
+  }
+
+  // The step a live run's working node is on, if the run says.
+  function currentStep(node, active) {
+    var steps = node && Array.isArray(node.steps) ? node.steps : [];
+    return active && typeof active.step === "number" ? steps[active.step] || null : null;
+  }
+
+  // One line about a step: the tool and its target, or what the agent said.
+  function stepLine(step) {
+    if (!step) return "";
+    if (step.type === "message") return String(step.text || "").replace(/\s+/g, " ").trim();
+    return String(step.tool || "") + (step.target ? " · " + step.target : "");
+  }
+
+  function stepDuration(ms) {
+    if (typeof ms !== "number") return "";
+    if (ms < 1000) return ms + " ms";
+    if (ms < 60000) return (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s";
+    var seconds = Math.round(ms / 1000);
+    return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+  }
+
+  // A tool call's output under its head: the first OUTPUT_LINES lines, "show all" for
+  // the rest, and a note when the run read cut it short.
+  function renderOutput(step, nodeId, index) {
+    var box = element("div", "output");
+    var output = typeof step.output === "string" ? step.output.replace(/\n$/, "") : null;
+    if (output === null) {
+      box.appendChild(element("p", "muted", step.status === "running" ? "Waiting for the tool to answer." : "No output was recorded."));
+      return box;
+    }
+    if (!output) {
+      box.appendChild(element("p", "muted", "The tool printed nothing."));
+      return box;
+    }
+    var lines = output.split("\n");
+    var all = expanded[nodeId][index] === "all";
+    box.appendChild(element("pre", "", all ? output : lines.slice(0, OUTPUT_LINES).join("\n")));
+    var foot = element("div", "output-foot");
+    if (lines.length > OUTPUT_LINES) {
+      foot.appendChild(element("span", "", all ? lines.length + " lines" : OUTPUT_LINES + " of " + lines.length + " lines"));
+      var more = element("button", "", all ? "show less" : "show all");
+      more.type = "button";
+      more.addEventListener("click", function () {
+        expanded[nodeId][index] = all ? "open" : "all";
+        rerenderPanel(index);
+      });
+      foot.appendChild(more);
+    }
+    if (step.trimmed) foot.appendChild(element("span", "trimmed", "output trimmed"));
+    if (foot.childNodes.length) box.appendChild(foot);
+    return box;
+  }
+
+  function renderStep(step, nodeId, index, current) {
+    var item = element("li", "step " + step.type + (current ? " current" : ""));
+    if (current) item.setAttribute("aria-current", "step");
+    var now = current ? element("span", "now", "now") : null;
+    if (step.type === "message") {
+      var said = element("div", "said", String(step.text || ""));
+      said.tabIndex = -1;
+      said.setAttribute("data-step", index);
+      item.appendChild(said);
+      if (now) item.appendChild(now);
+      return item;
+    }
+    var status = STEP_STATUS[step.status] ? step.status : "done";
+    var open = !!expanded[nodeId][index];
+    var head = element("button", "step-head s-" + status);
+    head.type = "button";
+    head.tabIndex = -1;
+    head.setAttribute("data-step", index);
+    head.setAttribute("aria-expanded", open ? "true" : "false");
+    var icon = element("span", "icon", STEP_ICONS[status]);
+    icon.setAttribute("aria-label", STEP_STATUS[status]);
+    head.appendChild(icon);
+    var call = element("span", "call", String(step.tool || "tool"));
+    if (step.target) call.appendChild(element("span", "target", " · " + step.target));
+    head.appendChild(call);
+    if (now) head.appendChild(now);
+    var took = stepDuration(step.duration_ms);
+    if (took) head.appendChild(element("span", "took", took));
+    head.addEventListener("click", function () {
+      if (expanded[nodeId][index]) delete expanded[nodeId][index];
+      else expanded[nodeId][index] = "open";
+      rerenderPanel(index);
+    });
+    item.appendChild(head);
+    if (open) item.appendChild(renderOutput(step, nodeId, index));
+    return item;
+  }
+
+  // Fill the panel for `node`: its title, and its steps in the order they happened.
+  // The step the keyboard was on keeps the keyboard, and the scroll stays where it was.
   function renderNodePanel(node, run) {
-    var commands = Array.isArray(node.commands) ? node.commands : [];
+    var steps = Array.isArray(node.steps) ? node.steps : [];
+    var shown = stepsOf(node).length;
+    var focused = document.activeElement && nodePanelBody.contains(document.activeElement)
+      ? document.activeElement.getAttribute("data-step") : null;
+    var scroll = nodePanelBody.scrollTop;
+    expanded[node.id] = expanded[node.id] || {};
     nodePanelTitle.replaceChildren(caption(node, false), element("span", "count",
-      !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
-    if (!commands.length) {
+      !shown ? "no steps" : shown === 1 ? "1 step" : shown + " steps"));
+    if (!shown) {
       nodePanelBody.replaceChildren(node.kind === "stage" ? stageNote(node)
-        : element("p", "muted", "No commands were recorded for this node."));
+        : element("p", "muted", "No steps were recorded for this node."));
       return;
     }
+    var active = run.live && run.active && run.active.node === node.id ? run.active.step : -1;
     var list = element("ol");
-    commands.forEach(function (command) {
-      list.appendChild(element("li")).appendChild(element("code", "", command));
+    list.id = "steps";
+    steps.forEach(function (step, index) {
+      if (step && (step.type === "tool" || step.type === "message")) {
+        list.appendChild(renderStep(step, node.id, index, index === active));
+      }
     });
     nodePanelBody.replaceChildren(list);
+    nodePanelBody.scrollTop = scroll;
+    if (focused !== null) focusStep(focused);
+  }
+
+  function rerenderPanel(index) {
+    if (!drawn || !openNode) return;
+    renderNodePanel(drawn.graph.byId[openNode], drawn.run);
+    focusStep(String(index));
+  }
+
+  // The panel's steps, in order: what ↑ and ↓ move between.
+  function stepTargets() {
+    return Array.prototype.slice.call(nodePanelBody.querySelectorAll("[data-step]"));
+  }
+
+  function focusStep(index) {
+    var target = nodePanelBody.querySelector('[data-step="' + index + '"]');
+    if (!target) return false;
+    stepTargets().forEach(function (other) { other.tabIndex = -1; });
+    target.tabIndex = 0;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+
+  // ↑ and ↓ move between steps; Enter and Space on a tool call expand it (it is a button).
+  nodePanelBody.addEventListener("keydown", function (event) {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    var targets = stepTargets();
+    if (!targets.length) return;
+    event.preventDefault();
+    var at = targets.indexOf(event.target.closest ? event.target.closest("[data-step]") : null);
+    var next = at < 0 ? 0 : Math.min(targets.length - 1, Math.max(0, at + (event.key === "ArrowDown" ? 1 : -1)));
+    focusStep(targets[next].getAttribute("data-step"));
+  });
+
+  // The step the keyboard starts on in a freshly opened panel: the current one in a
+  // live run, else the first.
+  function focusFirstStep() {
+    var current = nodePanelBody.querySelector(".current [data-step], .current[data-step]");
+    var first = current || stepTargets()[0];
+    if (first) focusStep(first.getAttribute("data-step"));
   }
 
   function openNodePanel(id) {
@@ -1249,6 +1462,7 @@
       drawn.cards[openNode].classList.remove("open");
       drawn.cards[openNode].setAttribute("aria-pressed", "false");
     }
+    if (openNode !== id) nodePanelBody.scrollTop = 0;
     openNode = id;
     drawn.cards[id].classList.add("open");
     drawn.cards[id].setAttribute("aria-pressed", "true");

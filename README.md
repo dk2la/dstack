@@ -78,9 +78,14 @@ Below is the run's graph, laid out left to right like a CI pipeline:
 
 Drag the canvas to pan it; zoom with the wheel, a trackpad or touch pinch, or the `+`, `−` and `fit` buttons. A finished run opens fitted to the screen.
 
-Click a node, or focus it and press Enter or Space, to open a panel on the right while the graph stays in view and the node stays highlighted. It lists the commands the node ran: every other tool call it made, in order, one line each with the tool's name and what it was pointed at. A command belongs to the skill last triggered where it ran (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. Esc closes the panel, and a second Esc goes back to the board. On the graph, ← and → move to the neighbouring node along the edges (→ into what a node started, and on to the next stage at the end of a branch), and ↑ and ↓ to the node above or below in the same column.
+Click a node, or focus it and press Enter or Space, to open the steps panel on the right while the graph stays in view and the node stays highlighted. It lists the node's steps in the order they happened:
 
-A run that is still going is followed live: the view reads the log again every 2 seconds, the node at work pulses and shows one "doing now" line with its latest command, and the canvas keeps that node centred until you pan or zoom it yourself. The node at work is the last one to have run a command in the stage that is running. If your system asks for reduced motion, the pulse is a static highlight. Once the run ends the view stops asking.
+- a tool call (every call other than starting a skill or a sub-agent): its status icon (✓ done, ✗ failed, ● running), the tool and what it was pointed at, for example `Bash · uv run pytest`, and how long it took. Click it, or press Enter or Space on it, to see the first 40 lines of what the tool printed, with a "show all" button when there is more. Very long output is cut when the log is read, and the panel then says "output trimmed";
+- a message: what the agent said, in full. Its thinking is left out.
+
+A step belongs to the skill last triggered where it happened (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. In the panel, ↑ and ↓ move between steps. Esc closes the panel, and a second Esc goes back to the board. On the graph, ← and → move to the neighbouring node along the edges (→ into what a node started, and on to the next stage at the end of a branch), and ↑ and ↓ to the node above or below in the same column.
+
+A run that is still going is followed live: the view reads the log again every 2 seconds, the node at work pulses and shows one "doing now" line with its latest step, its last step is marked "now" in the panel, and the canvas keeps that node centred until you pan or zoom it yourself. The node at work is the last one to have taken a step in the stage that is running. Steps you expanded stay expanded as the run is redrawn. If your system asks for reduced motion, the pulse is a static highlight. Once the run ends the view stops asking.
 
 A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the graph that could be read; a stage that never reported a result in a run that is over is shown as failed.
 
