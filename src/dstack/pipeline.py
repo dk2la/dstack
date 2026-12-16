@@ -25,7 +25,7 @@ from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.pause import format_reset
-from dstack.runlog import PIPELINE_EVENT, Status
+from dstack.runlog import PIPELINE_EVENT, AfterAgentStage, Status
 from dstack.spec_progress import MERGE_PREFIX, TICKET_PREFIX, reported_tickets
 from dstack.tasks import Task
 from dstack.workspace import SpecBranch, branch_name, spec_branch_name
@@ -509,7 +509,7 @@ f"Commits so far could not be pushed; they are kept on branch "
                 pass
 
     # -- helpers ------------------------------------------------------------
-    def _record(self, stage: str, status: Status, url: str | None = None) -> None:
+    def _record(self, stage: AfterAgentStage, status: Status, url: str | None = None) -> None:
         """Write a step taken after the sessions into the run's log, where the run read
         finds it. Best-effort: the log is for reading the run, never a reason to fail it."""
         event = {"type": PIPELINE_EVENT, "stage": stage, "status": status, "url": url}
