@@ -1900,15 +1900,27 @@
       head.appendChild(element("span", "window-name", limit.name));
       head.appendChild(element("span", "mono " + limit.level, bar(limit.utilization) + " " + shownPercent(limit.utilization)));
       var about = row.appendChild(element("div", "muted"));
-      about.appendChild(element("span", "mono " + limit.level, limit.status));
+      // A status only when Claude reported one: `/usage` gives none, and none is made up.
+      if (limit.status) {
+        about.appendChild(element("span", "mono " + limit.level, limit.status));
+        about.title = "Status as Claude reported it in a run log";
+      }
       if (limit.resets_at) {
-        about.appendChild(document.createTextNode(" · resets "));
+        if (limit.status) about.appendChild(document.createTextNode(" · "));
+        about.appendChild(document.createTextNode("resets "));
         about.appendChild(element("span", "mono", resetText(limit.resets_at) + " "));
         about.appendChild(countdown(limit.resets_at)).className += " mono";
       }
     });
     limitsPopover.appendChild(element("h3", "", "Overage"));
     limitsPopover.appendChild(element("div", "mono", overageText(limits.overage)));
+    // Only a run log reports overage, so it can be older than the windows above.
+    if (limits.overage) {
+      var overageAt = limits.overage.read_at;
+      limitsPopover.appendChild(element("p", "muted",
+        "From the latest rate_limit_event in a run log, " +
+        (overageAt ? "logged " + clockTime(overageAt) + age(overageAt) : "at an unknown time") + "."));
+    }
 
     limitsPopover.appendChild(element("h3", "", "Working now"));
     var working = ((board && board.columns) || {}).working || [];

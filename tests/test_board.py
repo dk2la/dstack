@@ -639,9 +639,9 @@ def test_a_watcher_pass_puts_the_limits_it_read_on_the_board(page: Page, tmp_pat
     assert limits["read_at"] == "2026-12-15T23:50:00Z"
     assert limits["windows"] == [
         {"name": "5h", "utilization": 33.0, "resets_at": "2026-12-16T03:20:00Z",
-         "status": "allowed", "level": "normal"},
+         "status": None, "level": "normal"},
         {"name": "week", "utilization": 92.0, "resets_at": "2026-12-21T01:00:00Z",
-         "status": "allowed_warning", "level": "warning"},
+         "status": None, "level": "warning"},
     ]  # fmt: skip
     assert limits["level"] == "warning"
     assert limits["overage"] is None
@@ -657,7 +657,7 @@ def test_before_any_reading_the_limits_are_unknown(page: Page):
 def test_limits_from_a_log_say_when_they_are_from_and_carry_the_overage(page: Page):
     page.limits = Limits(
         (LimitWindow("5h", 100.0, None, "allowed"), LimitWindow("week", 40.0, None, "rejected")),
-        Overage("rejected", "out_of_credits", False),
+        Overage("rejected", "out_of_credits", False, datetime(2026, 12, 12, 9, 0, tzinfo=UTC).timestamp()),
         datetime(2026, 12, 15, 21, 5, tzinfo=UTC).timestamp(),
         "log",
     )
@@ -667,7 +667,11 @@ def test_limits_from_a_log_say_when_they_are_from_and_carry_the_overage(page: Pa
     assert (limits["source"], limits["read_at"]) == ("log", "2026-12-15T21:05:00Z")
     assert [window["level"] for window in limits["windows"]] == ["exhausted", "exhausted"]
     assert limits["level"] == "exhausted"
-    assert limits["overage"] == {"status": "rejected", "disabled_reason": "out_of_credits", "in_use": False}
+    # Overage has its own time: only a run log reports it, and maybe long before the windows.
+    assert limits["overage"] == {
+        "status": "rejected", "disabled_reason": "out_of_credits", "in_use": False,
+        "source": "log", "read_at": "2026-12-12T09:00:00Z",
+    }  # fmt: skip
 
 
 def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):

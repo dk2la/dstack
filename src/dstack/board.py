@@ -250,39 +250,8 @@ class Board:
             ],
             "refreshed_at": self._refreshed_at,
             "columns": columns,
-            "limits": _limits(self._limits),
+            "limits": self._limits.as_json(),
         }
-
-
-def _stamp(seconds: float | None) -> str | None:
-    if seconds is None:
-        return None
-    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _limits(limits: Limits) -> dict[str, Any]:
-    """The Limit windows as the page shows them: in the header indicator and its popover."""
-    overage = limits.overage
-    return {
-        "source": limits.source,  # "/usage", "log" or "unknown"
-        "read_at": _stamp(limits.read_at),
-        "level": limits.level,  # the worst window's: "normal", "warning" or "exhausted"
-        "windows": [
-            {
-                "name": window.name,
-                "utilization": window.utilization,
-                "resets_at": _stamp(window.resets_at),
-                "status": window.status,
-                "level": window.level,
-            }
-            for window in limits.windows
-        ],
-        "overage": None if overage is None else {
-            "status": overage.status,
-            "disabled_reason": overage.disabled_reason,
-            "in_use": overage.in_use,
-        },
-    }  # fmt: skip
 
 
 def _card(
