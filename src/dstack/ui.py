@@ -24,6 +24,9 @@ RUN_ROUTE = "/api/runs/"  # followed by a run id
 class BoardSource(Protocol):
     def snapshot(self) -> Mapping[str, Any]: ...
 
+    # The snapshot with its working cards' runs read again: what the board route serves.
+    def current(self) -> Mapping[str, Any]: ...
+
 
 class PortUnavailable(Exception):
     """The page's port could not be bound: taken, not permitted or out of range."""
@@ -141,7 +144,7 @@ class UiServer:
                 elif route == "/":
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
-                    self._send_json(ui._board.snapshot())
+                    self._send_json(ui._board.current())
                 elif route == "/api/history":
                     self._send_json(ui._history())
                 elif route.startswith(RUN_ROUTE):

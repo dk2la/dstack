@@ -20,9 +20,25 @@ Run every command from this directory with `uv run dstack …`.
 |---|---|
 | `dstack add owner/repo` | Registers the repo, clones it privately, creates missing labels and `develop`, tries to protect `master`. Safe to repeat. |
 | `dstack watch` | Polls every 60s and works the queue. `--once` does a single pass and exits when its tasks finish. `--ui` also serves a local page (see below); `--port N` chooses its port. |
-| `dstack status` | Read-only view of each repo's queue, running task and recent results. A spec is listed once, as `[spec, K tickets]`. While the watcher is paused for the usage limit, it says until when. |
+| `dstack status` | Read-only view of each repo's queue, running task and recent results, after one line with the Claude account's limits (see below). A spec is listed once, as `[spec, K tickets]`. While the watcher is paused for the usage limit, it says until when. |
 
 Stop the watcher with Ctrl-C. Running agent sessions are ended and their issues become `agent-failed`.
+
+### Claude limits
+
+`dstack status` starts with the account's Limit windows, for example:
+
+```
+Claude limits: 5h 33% (resets 03:20) · week 14% (resets Dec 21) · week Fable 17%
+```
+
+Each window shows how much of it is used and when it resets: a time when that is within a day, a date otherwise, and nothing when it resets with the window before it. The windows cover the whole account, your own interactive sessions included.
+
+The numbers come from `claude -p /usage`, which spends no tokens; every `Current …: N% used · … resets …` line of its answer is one window, the per-model weekly windows included, and the rest of the text is ignored. When that call fails or none of its lines can be read, dstack uses the latest `rate_limit_event` in the run logs under `runs/` instead (the 5-hour and weekly windows) and ends the line with `(data from HH:MM)`, since that may be stale. With neither, the line says `Claude limits unknown`.
+
+`/usage` reports neither a status for its windows nor overage. A window's status (`allowed`, `allowed_warning`, `rejected`) is shown only when a log's event reported it, and overage always comes from the latest event, shown with when it was logged, which can be older than the windows.
+
+The watcher reads the limits the same way once per pass. They are only shown: dstack never stops or delays a run because of them.
 
 ### The page
 
@@ -45,32 +61,50 @@ The page is a board with four columns across every watched repo:
 
 A spec is one card in every column, never one per ticket, whatever the tickets' labels. It shows "N of M tickets merged": M is the spec's open tickets, N how many its latest run has merged into the spec branch so far, and in the Working column N grows as the run goes (once per watcher pass). A spec with no run yet shows "M tickets".
 
-Each card shows its repo and title and links to GitHub. A Working card also shows the stage its run has got to (implement, review or fix) and how long the run has been going. Agent sessions have no time limit, so this is how you spot one that hangs. The links are: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+The header shows the Claude account's limits on every view (Board, History and a run), for example `5h ▓▓▓░░░░░░░ 33% · wk ▓░░░░░░░░░ 14%`, read by the watcher once per pass as described under [Claude limits](#claude-limits). It turns yellow when a window is near its limit (Claude says `allowed_warning`, or 90% and up) and red when one is used up (`rejected`, or 100%). Limits taken from a run log end with "data from HH:MM"; with no data at all it says "limits unknown". Click it for every Limit window with its reset time and a countdown, whether overage is on (and why not, for example `out_of_credits`, with when the run log reported it), the agents working right now with their repo, issue, stage and Context fill (click one to open its run), and when and from where the limits were read. Esc or a click outside closes it.
 
-Clicking a card opens a large panel with the flow diagram of the issue's latest run, read from its log in `runs/`:
+Each card shows its repo and title and links to GitHub. A Working card also shows the stage its run has got to (implement, review, fix, pr, ci, merge or release), how long the run has been going, and the Context fill of its main session (for example `ctx 15%`). The stage and the Context fill are read again from the run's log every time the page refreshes the board, every 5 seconds, so they keep up with the run between watcher passes. Agent sessions have no time limit, so this is how you spot one that hangs, or one nearing a full context. A card with no run log yet shows none of these. The links are: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
-- three columns for the pipeline's stages (implement, PR review, fix), each marked done, failed, running, not started or skipped. A finished run whose pull request review found nothing critical shows fix as skipped;
-- in a spec run, each ticket's subagent is its own node labelled with the ticket number, and subagents that ran at the same time are drawn side by side. The PR review and the fix stay their own stages after implementation;
-- one node for the session of each stage, one for every skill it triggered and one for every sub-agent it started. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
-- arrows meaning "this triggered that", also from a sub-agent to what it started itself;
-- every node coloured by its status, and above the diagram how the run ended and how long it took;
-- under the diagram, the commands of the node you open (click it, or focus it and press Enter or Space): every other tool call it made, in order, one line each with the tool's name and what it was pointed at (the shell command, the file path, the search pattern). A command belongs to the skill last triggered where it ran (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. A sub-agent's own tool calls are in the log, so a sub-agent lists its commands like any other node. A node with no recorded commands says so.
+Clicking a card (or its **Open run** button) opens the issue's latest run in a full-screen run view, read from its log in `runs/`. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly. **← Board**, or Esc when no node panel is open, takes you back to the board scrolled where you left it, with the focus back on the card's **Open run** button (or the History entry) you opened it from.
 
-A run that is still going is followed live: the panel reads the log again every 2 seconds, the node at work pulses and shows one "doing now" line with its latest command, and the heading counts how long the run has been going. The node at work is the last one to have run a command in the stage that is running. If your system asks for reduced motion, the pulse is a static highlight. Once the run ends the panel stops asking.
+The top of the view shows the issue, its repo, how the run ended (as far as the log shows), how long it took or has been going, when it started, the run's Spend (its steps and tokens), its cost as the API equivalent, and the Context fill of its main session (the one last at work). When the issue was tried more than once, a picker there switches between its attempts; a card opens the latest.
 
-A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the diagram that could be read; a stage that never reported a result in a run that is over is shown as failed. Close the panel (the button, Esc or a click outside it) to return to the board where you left it. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly.
+Below is the run's graph, laid out left to right like a CI pipeline:
 
-**History**, next to **Board** in the header, lists every run found in `runs/`, newest first: how it ended (done, needs info, failed, running or unknown), its repo and issue, and when it started. It is built from the log files alone, so it includes runs of issues that are now closed and runs made before the page existed. Each attempt at an issue is its own entry and opens the same panel with its own diagram. When an issue was tried more than once, the panel has a picker for its attempts; a card opens the latest. The Project filter applies to History too. A failed single issue whose run left no pull request is on no column of the board, so History is where to find it.
+- the whole path of the run in order, `implement → PR review → fix → push + PR → CI → merge → release PR`, each stage headed by its name and marked done, failed, running, pending or skipped, joined by a line from one stage to the next. Stages that have not happened are grey and dashed, and a stage at work pulses (a static highlight under reduced motion). A stage that never started is skipped once one the pipeline takes after it has started, or once the run has ended: a run whose pull request review found nothing critical shows fix as skipped. The pipeline pushes and opens the pull request before the PR review, so while push + PR is done the PR review and fix are still pending, not skipped;
+- the stages after the agent's sessions come from what dstack itself did, which the pipeline writes into the run's log as it goes: push + PR is done once the branch is pushed and its pull request open; CI is done when the checks pass, failed when they fail or do not finish in 30 minutes, and skipped when the repo has no checks; merge is done once the pull request is merged; release PR is done once the issue is listed in the release pull request. Opening one of these stages names its pull request. A stage dstack has no record of is pending while the run is live and skipped once it has ended (so are all four in logs from before this was recorded), and one that started but never finished in an ended run is failed. The page asks GitHub for none of this;
+- in each stage, one node for its session, one for every skill it ran and one for every sub-agent it started, each to the right of what started it, with smooth curved edges meaning "this started that", also from a sub-agent to what it started itself. Nodes started by the same caller are stacked as a column of parallel nodes, so a spec run's ticket sub-agents (each labelled with its ticket number) sit side by side in one column. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
+- each node is a card with a status stripe on the left, an icon for its kind (a square for a session, a diamond for a skill, a circle for a sub-agent), its kind and status, its name, and a monospace line with its Spend and Context fill, such as `12 steps · 3m 20s · 48k tok · ctx 15%`.
+
+**Spend** is what a node consumed: its steps (the tool calls it made and the messages it wrote, as listed in its panel), how long it was at work, and its tokens (input, output and cache read, added up on the card; the run's header and the open node's panel show the split). A node's tokens are those of the messages it sent itself, so the nodes add up to the run. A session lasts the time its results report, a sub-agent the time its task's notification reports, and a skill from its start until the next skill takes over where it ran. Claude Code logs a message while it streams, with only the first few of its output tokens; each session's result reports all of its own, and what its messages lacked is added to the session's node. So a session's and the run's output tokens are complete, while a skill's and a sub-agent's undercount. Each session card also shows `total_cost_usd` from the session's result, and the run's header shows the sum across sessions, both labelled as the **API equivalent**: what those tokens would cost on the Claude API. Under a subscription this is not money you paid, and the run's header and the node panel say so on screen (the card keeps the short `API eq.`). Skills and sub-agents get no dollar figure, because Claude only reports cost per session.
+
+**Context fill** is how full an agent's context is: the input, cache-read and cache-creation tokens of the last message a session or sub-agent sent, over the model's context window from the session's result (1,000,000 tokens until the result arrives). A sub-agent's messages are told apart by the call that started it, so its Context fill is its own, not its caller's. A finished node keeps its last value. Skills share their caller's context and have none of their own.
+
+Drag the canvas to pan it; zoom with the wheel, a trackpad or touch pinch, or the `+`, `−` and `fit` buttons. A finished run opens fitted to the screen.
+
+Click a node, or focus it and press Enter or Space, to open the steps panel on the right while the graph stays in view and the node stays highlighted. It lists the node's steps in the order they happened:
+
+- a tool call (every call other than starting a skill or a sub-agent): its status icon (✓ done, ✗ failed, ● running), the tool and what it was pointed at, for example `Bash · uv run pytest`, and how long it took. Click it, or press Enter or Space on it, to see the first 40 lines of what the tool printed, with a "show all" button when there is more. Very long output is cut when the log is read, and the panel then says "output trimmed";
+- a message: what the agent said, in full. Its thinking is left out.
+
+A step belongs to the skill last triggered where it happened (the main session or a sub-agent), or before any skill to that sub-agent or to the stage's session. In the panel, ↑ and ↓ move between steps. Esc closes the panel, and a second Esc goes back to the board. On the graph, ← and → move to the neighbouring node along the edges (→ into what a node started, and on to the next stage at the end of a branch), and ↑ and ↓ to the node above or below in the same column.
+
+A run that is still going is followed live: the view reads the log again every 2 seconds, the node at work pulses and shows one "doing now" line with its latest step, its last step is marked "now" in the panel, and the canvas keeps that node centred until you pan or zoom it yourself. The node at work is the last one to have taken a step in the stage that is running. Steps you expanded stay expanded as the run is redrawn. If your system asks for reduced motion, the pulse is a static highlight. Once the run ends the view stops asking.
+
+A card whose issue has no run yet says so. A damaged or cut-off log gives the part of the graph that could be read; a stage that never reported a result in a run that is over is shown as failed.
+
+**History**, next to **Board** in the header, lists every run found in `runs/`, newest first: how it ended (done, needs info, failed, running or unknown), its repo and issue, and when it started. It is built from the log files alone, so it includes runs of issues that are now closed and runs made before the page existed. Each attempt at an issue is its own entry and opens the run view on that attempt. The Project filter applies to History too. A failed single issue whose run left no pull request is on no column of the board, so History is where to find it.
 
 | Data | Source | Refresh |
 |---|---|---|
-| Diagram and "doing now" line | Local run logs | Every 2 seconds while the run is live |
+| Diagram, whole path and "doing now" line | Local run logs | Every 2 seconds while the run is live |
 | History | Local run logs | Every 5 seconds |
-| Issue and pull request states, and the stage on a card | GitHub, through the watcher | The 60-second poll |
+| A Working card's stage and Context fill | Local run logs | Every 5 seconds |
+| Issue and pull request states | GitHub, through the watcher | The 60-second poll |
 
 The board is rebuilt once per watcher pass, so the page makes no GitHub calls of its own and the header says when the data was last refreshed. A repo that could not be reached keeps its last known cards and is marked unreachable.
 
-The page follows your system's light or dark setting.
+The page has a neutral, flat look: grey surfaces with 1px borders and small corners, no shadows, small uppercase labels, and the system's sans font for text. Numbers, ids, times, percentages and token counts are in a monospace font so they line up. It follows your system's light or dark setting. One orange accent marks only the focused element and the active tab (**Board** or **History**), and each status keeps one colour everywhere: blue for working, green for done, yellow for needs you, red for failed, grey for queued. If your system asks for reduced motion, nothing on the page moves.
 
 ## Which issues are picked up
 

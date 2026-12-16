@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from dstack.board import Board
+from dstack.usage import UNKNOWN
 from dstack.config import Config
 from dstack.ui import UiServer
 from dstack.workspace import branch_name
@@ -29,7 +30,7 @@ class Page:
         self.github = FakeGitHub()
         self.runs = folder / "runs"
         self.runs.mkdir()
-        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, self.runs)
+        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, lambda: UNKNOWN, self.runs)
         self.server = UiServer(self.board, port=0, runs_dir=self.runs)
         self.server.start()
 
@@ -70,7 +71,13 @@ def page(tmp_path: Path) -> Iterator[Page]:
 
 
 def statuses(run: dict[str, Any]) -> dict[str, str]:
-    return {stage["name"]: stage["status"] for stage in run["stages"]}
+    """The statuses of the agent's sessions' stages."""
+    return {stage["name"]: stage["status"] for stage in run["stages"][:3]}
+
+
+def after_agent(run: dict[str, Any]) -> list[str]:
+    """The statuses of the stages that follow the sessions: push + PR, CI, merge, release PR."""
+    return [stage["status"] for stage in run["stages"][3:]]
 
 
 def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
@@ -85,30 +92,47 @@ def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
         "mattpocock-skills:tdd",
         "mattpocock-skills:code-review",
     ]
-    assert {"from": "implement", "to": "implement-1"} in run["arrows"]
+    assert {"from": "implement", "to": "implement-1"} in run["edges"]
 
 
-def test_a_run_lists_the_commands_of_each_node_in_order(page: Page):
+def step_lines(node: dict[str, Any]) -> list[str]:
+    """A node's steps, one line each: what the agent said, or the tool and its target."""
+    return [
+        step["text"] if step["type"] == "message" else " ".join(filter(None, (step["tool"], step["target"])))
+        for step in node["steps"]
+    ]
+
+
+def test_a_run_lists_the_steps_of_each_node_in_order(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "implement-review-fix"))
 
-    assert {node["id"]: node["commands"] for node in run["nodes"]} == {
-        "implement": ["Bash: git status"],
-        "implement-1": ["Read: /work/src/app.py"],
+    assert {node["id"]: step_lines(node) for node in run["nodes"]} == {
+        "implement": ["Reading the issue.", "Bash git status"],
+        "implement-1": ["Read /work/src/app.py"],
         "implement-2": ["StructuredOutput"],
-        "implement-3": ["Bash: git diff develop"],
-        "implement-4": ["Bash: gh issue view 7"],
+        "implement-3": ["Bash git diff develop"],
+        "implement-4": ["Bash gh issue view 7"],
         "review": [],
-        "review-1": ["Bash: git diff"],
-        "fix": ["Bash: uv run pytest"],
+        "review-1": ["Bash git diff"],
+        "fix": ["Bash uv run pytest"],
     }
 
 
-def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
+def test_a_sub_agent_the_log_records_nothing_inside_has_no_steps(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "failed-agent"))
 
     agents = [node for node in run["nodes"] if node["kind"] == "agent"]
-    assert [node["commands"] for node in agents] == [[], []]
-    assert [arrow["from"] for arrow in run["arrows"]] == ["implement", "implement"]
+    assert [node["steps"] for node in agents] == [[], []]
+    assert [edge["from"] for edge in run["edges"]] == ["implement", "implement"]
+
+
+def test_a_run_carries_its_spend_and_its_main_sessions_context_fill(page: Page):
+    run = page.run(page.log(DEMO, 17, "20261212-224353", "real-run-whole"))
+
+    assert run["spend"]["cost_usd"] == pytest.approx(3.878229 + 2.3002896 + 1.416779)
+    assert run["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
+    sessions = [node for node in run["nodes"] if node["kind"] == "session"]
+    assert [node["spend"]["duration_ms"] for node in sessions] == [654307, 217003, 255950]
 
 
 def test_a_runs_repo_issue_and_start_time_come_from_its_log_file(page: Page):
@@ -148,7 +172,7 @@ def test_an_empty_log_gives_a_diagram_with_no_work_in_it(page: Page):
 
     assert run["outcome"] == "unknown"
     assert [node["kind"] for node in run["nodes"]] == ["session", "session", "session"]
-    assert run["arrows"] == []
+    assert run["edges"] == []
 
 
 def test_an_unknown_run_is_not_found(page: Page):
@@ -302,8 +326,8 @@ def test_a_log_that_grows_between_two_requests_returns_the_longer_diagram(page: 
     page.board.refresh()
     whole = page.log(DEMO, 8, "20261212-110000", "implement-review-fix")
     grown, at_once = page.run(run_id), page.run(whole)
-    assert [grown[key] for key in ("outcome", "stages", "nodes", "arrows")] == [
-        at_once[key] for key in ("outcome", "stages", "nodes", "arrows")
+    assert [grown[key] for key in ("outcome", "stages", "nodes", "edges")] == [
+        at_once[key] for key in ("outcome", "stages", "nodes", "edges")
     ]
 
 
@@ -320,8 +344,8 @@ def test_a_line_half_written_when_the_run_was_asked_for_is_read_once_it_is_whole
     after = page.run(run_id)
 
     assert page.run(run_id) == after  # asking again reads nothing twice
-    assert sum(len(node["commands"]) for node in after["nodes"]) == 1 + sum(
-        len(node["commands"]) for node in before["nodes"]
+    assert sum(len(node["steps"]) for node in after["nodes"]) == 1 + sum(
+        len(node["steps"]) for node in before["nodes"]
     )
 
 
@@ -334,7 +358,7 @@ def test_a_log_that_was_replaced_by_a_shorter_one_is_read_from_its_start(page: P
     assert statuses(page.run(run_id)) == {"implement": "done", "review": "skipped", "fix": "skipped"}
 
 
-def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
+def test_a_live_run_names_its_active_node_and_its_current_step(page: Page):
     page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
     run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
     page.board.refresh()
@@ -343,7 +367,8 @@ def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
 
     active = next(node for node in run["nodes"] if node["id"] == run["active"]["node"])
     assert active["kind"] == "agent"
-    assert run["active"]["command"] == active["commands"][-1] == "Bash: ls"
+    assert run["active"]["step"] == len(active["steps"]) - 1
+    assert step_lines(active)[-1] == "Bash ls"
 
 
 def test_a_run_that_is_not_live_has_no_active_node(page: Page):
@@ -366,6 +391,18 @@ def test_a_working_card_carries_the_stage_its_run_has_got_to_and_when_it_started
     assert card["stage"] == "implement"
     assert card["started_at"] == page.run(run_id)["started_at"]
     (page.runs / run_id).write_bytes(recording)
+    assert page.cards("working")[0]["stage"] == "review"
+
+
+def test_a_working_cards_stage_is_the_pr_review_while_it_runs_after_the_pull_request_opened(page: Page):
+    """The pipeline opens the pull request before the PR review, so the review is where a
+    run has got to although push + PR is listed after it."""
+    page.github.add(DEMO, make_issue(11, labels=("agent-in-progress",)))
+    recording = (RECORDED / "real-run-merged.log").read_bytes().splitlines(keepends=True)
+    review_at_work = next(i for i, line in enumerate(recording) if b"git rev-parse origin/develop" in line)
+    run_id = page.log(DEMO, 11, "20261216-033251", "empty")
+    (page.runs / run_id).write_bytes(b"".join(recording[: review_at_work + 1]))
+
     assert page.cards("working")[0]["stage"] == "review"
 
 
@@ -404,3 +441,104 @@ def test_a_log_that_was_replaced_by_a_longer_one_is_read_from_its_start(page: Pa
 
     whole = page.run(page.log(DEMO, 8, "20261212-100000", "implement-review-fix"))
     assert page.run(run_id)["nodes"] == whole["nodes"]
+
+
+# -- the whole path: what follows the agent's sessions --------------------------
+
+
+def test_a_run_has_every_stage_of_the_whole_path_in_order(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+
+    run = page.run(run_id)
+
+    assert [stage["title"] for stage in run["stages"]] == [
+        "implement", "PR review", "fix", "push + PR", "CI", "merge", "release PR"
+    ]  # fmt: skip
+
+
+def test_what_follows_the_agent_is_pending_while_a_run_with_nothing_known_of_it_is_live(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["pending"] * 4
+
+
+def test_what_follows_the_agent_is_skipped_once_a_run_with_nothing_known_of_it_has_ended(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["skipped"] * 4
+
+
+def after_the_sessions(page: Page, run_id: str, *steps: tuple[str, str, Any]) -> None:
+    """Append what the pipeline writes into a run's log once the sessions are over."""
+    with (page.runs / run_id).open("a") as log:
+        for stage, status, url in steps:
+            log.write(json.dumps({"type": "dstack", "stage": stage, "status": status, "url": url}) + "\n")
+
+
+PR_URL = "https://github.com/dk2la/demo/pull/12"
+RELEASE_URL = "https://github.com/dk2la/demo/pull/3"
+
+
+def test_a_merged_run_shows_its_pr_ci_merge_and_release_done_with_their_pull_requests(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(
+        page, run_id,
+        ("pr", "running", None), ("pr", "done", PR_URL),
+        ("ci", "running", PR_URL), ("ci", "done", PR_URL),
+        ("merge", "running", PR_URL), ("merge", "done", PR_URL),
+        ("release", "running", None), ("release", "done", RELEASE_URL),
+    )  # fmt: skip
+
+    run = page.run(run_id)
+
+    assert [(stage["status"], stage["url"]) for stage in run["stages"][3:]] == [
+        ("done", PR_URL), ("done", PR_URL), ("done", PR_URL), ("done", RELEASE_URL)
+    ]  # fmt: skip
+    assert run["outcome"] == "done"
+
+
+def test_a_live_run_waiting_for_ci_shows_ci_running_and_the_fix_it_never_needed_skipped(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "running", PR_URL))
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert statuses(run)["fix"] == "skipped"
+    assert after_agent(run) == ["done", "running", "pending", "pending"]
+
+
+def test_a_run_whose_ci_failed_failed_and_was_never_merged(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "running", PR_URL), ("ci", "failed", PR_URL))
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["done", "failed", "skipped", "skipped"]
+    assert run["outcome"] == "failed"
+
+
+def test_a_step_after_the_sessions_that_never_finished_in_an_ended_run_failed(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "done", PR_URL), ("merge", "running", PR_URL))
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["done", "done", "failed", "skipped"]
+    assert run["outcome"] == "failed"
+
+
+def test_a_step_the_log_cannot_read_is_left_out(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("deploy", "done", None), ("pr", "exploded", None), ("pr", "done", 12))
+
+    run = page.run(run_id)
+
+    assert [(stage["status"], stage["url"]) for stage in run["stages"][3:]][0] == ("done", None)

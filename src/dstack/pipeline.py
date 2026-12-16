@@ -13,6 +13,7 @@ review follows the fix.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.github import DONE, FAILED, IN_PROGRESS, NEEDS_INFO, CiResult, Issue, PullRequest
 from dstack.pause import format_reset
+from dstack.runlog import PIPELINE_EVENT, AfterAgentStage, Status
 from dstack.spec_progress import MERGE_PREFIX, TICKET_PREFIX, reported_tickets
 from dstack.tasks import Task
 from dstack.workspace import SpecBranch, branch_name, spec_branch_name
@@ -84,6 +86,11 @@ CI_TIMEOUT_MINUTES = 30
 
 # What a spec's failure comment lists as landed when the session reported no tickets.
 _UNKNOWN = "unknown"
+
+# How a CI result shows on the run's CI stage: no checks at all means there was no CI to run.
+_CI_STAGE: dict[CiResult, Status] = {
+    "green": "done", "none": "skipped", "red": "failed", "timeout": "failed"
+}  # fmt: skip
 
 RELEASE_HEADER = (
     "Rolling release maintained by dstack. Merging it is your call; "
@@ -327,6 +334,7 @@ class _Run:
         assert self.worktree is not None
         if workspace.commits_ahead(self.worktree, self.base) == 0:
             raise _Failed("the agent reported success but committed nothing")
+        self._record("pr", "running")
         workspace.push(self.worktree, self.branch)
         self.pr = github.find_pr(self.repo, self.branch, self.base)
         if self.pr is None:
@@ -335,6 +343,7 @@ class _Run:
         elif self.pr.body != body:
             # An earlier run's PR: it now describes this run's session.
             github.edit_pr_body(self.repo, self.pr.number, body)
+        self._record("pr", "done", self.pr.url)
         return self.pr
 
     def _review_and_fix(self, pr: PullRequest) -> None:
@@ -359,12 +368,16 @@ class _Run:
     def _merge(self, pr: PullRequest) -> Outcome:
         """Wait for CI, merge when it is green or absent, and report."""
         github = self.p.github
+        self._record("ci", "running", pr.url)
         ci = github.wait_for_ci(self.repo, pr.number, CI_TIMEOUT_MINUTES * 60)
+        self._record("ci", _CI_STAGE[ci], pr.url)
         if ci == "red":
             raise _Failed("CI failed on the pull request", pr)
         if ci == "timeout":
             raise _Failed(f"CI did not finish within {CI_TIMEOUT_MINUTES} minutes", pr)
+        self._record("merge", "running", pr.url)
         github.merge_pr(self.repo, pr.number)
+        self._record("merge", "done", pr.url)
         return self.finish([])
 
     def finish(self, warnings: list[str]) -> Outcome:
@@ -399,6 +412,16 @@ class _Run:
         return self._outcome("done", detail)
 
     def _update_release_pr(self) -> None:
+        self._record("release", "running")
+        try:
+            url = self._list_in_release_pr()
+        except Exception:
+            self._record("release", "failed")
+            raise
+        self._record("release", "done", url)
+
+    def _list_in_release_pr(self) -> str:
+        """List the issues in the release pull request, opening it if need be; its address."""
         github, config = self.p.github, self.p.config
         head, base = config.integration_branch, config.release_branch
         release = github.find_pr(self.repo, head, base)
@@ -407,9 +430,10 @@ class _Run:
         for issue in self.issues:
             body = release_body(body, issue)
         if release is None:
-            github.create_pr(self.repo, head, base, f"Release: {head} → {base}", body)
-        elif body != release.body:
+            return github.create_pr(self.repo, head, base, f"Release: {head} → {base}", body).url
+        if body != release.body:
             github.edit_pr_body(self.repo, release.number, body)
+        return release.url
 
     # -- the failure path -----------------------------------------------------
     def fail(self, reason: str, pr: PullRequest | None) -> Outcome:
@@ -485,6 +509,17 @@ f"Commits so far could not be pushed; they are kept on branch "
                 pass
 
     # -- helpers ------------------------------------------------------------
+    def _record(self, stage: AfterAgentStage, status: Status, url: str | None = None) -> None:
+        """Write a step taken after the sessions into the run's log, where the run read
+        finds it. Best-effort: the log is for reading the run, never a reason to fail it."""
+        event = {"type": PIPELINE_EVENT, "stage": stage, "status": status, "url": url}
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(event) + "\n")
+        except OSError:
+            pass
+
     def _session(
         self,
         prompt: str,

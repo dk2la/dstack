@@ -9,6 +9,7 @@ import pytest
 
 from dstack.board import Board
 from dstack.config import Config
+from dstack.usage import UNKNOWN
 from dstack.ui import PortUnavailable, UiServer
 
 from .fakes import FakeGitHub
@@ -17,7 +18,7 @@ DEMO, OTHER = "dk2la/demo", "dk2la/other"
 
 
 def board(*repos: str) -> Board:
-    return Board(Config(repos=list(repos)), FakeGitHub())
+    return Board(Config(repos=list(repos)), FakeGitHub(), lambda: UNKNOWN)
 
 
 @pytest.fixture
@@ -122,6 +123,9 @@ def test_a_request_addressed_to_another_name_is_refused(server: UiServer, host: 
 class BrokenBoard:
     def snapshot(self) -> dict[str, object]:
         return {"broken": object()}
+
+    def current(self) -> dict[str, object]:
+        return self.snapshot()
 
 
 def test_a_bug_in_the_handler_is_not_swallowed(capfd: pytest.CaptureFixture[str]):
