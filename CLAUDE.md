@@ -23,3 +23,14 @@ This repo follows git flow, and every change lands through a pull request.
 - Write release notes for every release: publish a GitHub Release on the tag (`gh release create vX.Y.Z --notes-file …`). Say what changed for someone using dstack, grouped as Added, Changed and Fixed, with the pull request numbers; leave out internal refactors.
 - After a release or hotfix, merge `master` back into `develop` through a pull request so the two do not drift.
 - The tags are the revert points: to undo a bad release, go back to the previous tag. `v0.1.0` is the first build.
+- A release is not finished until all of these are done: tag pushed, GitHub Release published, merge-back PR opened, and the user's checkout updated (next section).
+
+## The user's checkout
+
+- This folder is where the user runs `dstack watch --ui`, so it always stays on `master` at the latest release. Never leave it on another branch.
+- Do all branch work (feature, bugfix, release, hotfix) in a separate git worktree, never by checking out a branch here.
+- Right after every merge into `master`, update this checkout: `git fetch --tags`, `git checkout master`, `git pull --ff-only`, `uv sync`. Keep the user's uncommitted changes (stash and pop them). Then tell the user the checkout is on the new tag, and that a running watcher must be restarted to pick it up.
+
+## Test repository
+
+- Every check against real GitHub or real headless Claude uses the existing private repo `dk2la/dstack-e2e-test`. Never create another test repository.
