@@ -604,3 +604,13 @@ def test_a_single_issue_card_has_no_ticket_count(page: Page):
     [card] = page.column("working")
 
     assert (card["tickets"], card["merged"]) == (None, None)
+
+
+def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
+    page.github.add(DEMO, make_issue(17, labels=("agent-in-progress",)))
+    page.log(DEMO, 17, "real-run-whole")
+
+    [card] = page.column("working")
+
+    # The fix session's last message, over the window its result reports.
+    assert card["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
