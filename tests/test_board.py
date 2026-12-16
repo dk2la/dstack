@@ -692,6 +692,21 @@ def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
     assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
 
 
+def test_a_working_cards_stage_and_context_fill_follow_its_log_between_refreshes(page: Page):
+    """GitHub is asked once a pass, but a run moves on in seconds: a working card reads
+    its run again whenever the page asks for the board."""
+    page.github.add(DEMO, make_issue(17, labels=("agent-in-progress",)))
+    page.log(DEMO, 17, "real-run-whole", lines=3)
+    [early] = page.column("working")
+
+    page.log(DEMO, 17, "real-run-whole")
+    [late] = page.read()["columns"]["working"]
+
+    assert (early["stage"], early["context"]) == ("implement", None)
+    assert late["stage"] == "fix"
+    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+
+
 def test_a_working_card_without_a_run_has_no_context_fill(page: Page):
     page.github.add(DEMO, make_issue(1, labels=("agent-in-progress",)))
 

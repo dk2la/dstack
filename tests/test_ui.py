@@ -123,6 +123,9 @@ class BrokenBoard:
     def snapshot(self) -> dict[str, object]:
         return {"broken": object()}
 
+    def current(self) -> dict[str, object]:
+        return self.snapshot()
+
 
 def test_a_bug_in_the_handler_is_not_swallowed(capfd: pytest.CaptureFixture[str]):
     server = UiServer(BrokenBoard(), port=0)
