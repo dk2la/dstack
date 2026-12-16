@@ -59,7 +59,7 @@ The page is a board with four columns across every watched repo:
 
 A spec is one card in every column, never one per ticket, whatever the tickets' labels. It shows "N of M tickets merged": M is the spec's open tickets, N how many its latest run has merged into the spec branch so far, and in the Working column N grows as the run goes (once per watcher pass). A spec with no run yet shows "M tickets".
 
-Each card shows its repo and title and links to GitHub. A Working card also shows the stage its run has got to (implement, review or fix) and how long the run has been going. Agent sessions have no time limit, so this is how you spot one that hangs. The links are: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
+Each card shows its repo and title and links to GitHub. A Working card also shows the stage its run has got to (implement, review, fix, pr, ci, merge or release) and how long the run has been going. Agent sessions have no time limit, so this is how you spot one that hangs. The links are: an issue card to the issue, a pull request card to the pull request. An issue card also links to its pull request when it has one: a queued, working or `needs-info` issue to the open pull request of its branch, a done issue to the release pull request that lists it. The **Project** filter shows one repo or all of them; the choice is remembered by your browser and only changes what you see, never what the watcher works.
 
 Clicking a card (or its **Open run** button) opens the issue's latest run in a full-screen run view, read from its log in `runs/`. While a run is open the address ends in `#run=<run id>`, so a run can be bookmarked or opened directly. **← Board**, or Esc when no node panel is open, takes you back to the board scrolled where you left it.
 
@@ -67,7 +67,8 @@ The top of the view shows the issue, its repo, how the run ended (as far as the 
 
 Below is the run's graph, laid out left to right like a CI pipeline:
 
-- the pipeline's stages (implement, PR review, fix) in order, each headed by its name and marked done, failed, running, pending or skipped, joined by a line from one stage to the next. Stages that have not happened are grey and dashed. A finished run whose pull request review found nothing critical shows fix as skipped;
+- the whole path of the run in order, `implement → PR review → fix → push + PR → CI → merge → release PR`, each stage headed by its name and marked done, failed, running, pending or skipped, joined by a line from one stage to the next. Stages that have not happened are grey and dashed, and a stage at work pulses (a static highlight under reduced motion). A stage that never started is skipped once a later one has started: a run whose pull request review found nothing critical shows fix as skipped;
+- the stages after the agent's sessions come from what dstack itself did, which the pipeline writes into the run's log as it goes: push + PR is done once the branch is pushed and its pull request open; CI is done when the checks pass, failed when they fail or do not finish in 30 minutes, and skipped when the repo has no checks; merge is done once the pull request is merged; release PR is done once the issue is listed in the release pull request. Opening one of these stages names its pull request. A stage dstack has no record of is pending while the run is live and skipped once it has ended (so are all four in logs from before this was recorded), and one that started but never finished in an ended run is failed. The page asks GitHub for none of this;
 - in each stage, one node for its session, one for every skill it ran and one for every sub-agent it started, each to the right of what started it, with smooth curved edges meaning "this started that", also from a sub-agent to what it started itself. Nodes started by the same caller are stacked as a column of parallel nodes, so a spec run's ticket sub-agents (each labelled with its ticket number) sit side by side in one column. Ordinary tool calls (file reads, edits, shell commands) are not nodes;
 - each node is a card with a status stripe on the left, an icon for its kind (a square for a session, a diamond for a skill, a circle for a sub-agent), its kind and status, and its name.
 
@@ -83,7 +84,7 @@ A card whose issue has no run yet says so. A damaged or cut-off log gives the pa
 
 | Data | Source | Refresh |
 |---|---|---|
-| Diagram and "doing now" line | Local run logs | Every 2 seconds while the run is live |
+| Diagram, whole path and "doing now" line | Local run logs | Every 2 seconds while the run is live |
 | History | Local run logs | Every 5 seconds |
 | Issue and pull request states, and the stage on a card | GitHub, through the watcher | The 60-second poll |
 

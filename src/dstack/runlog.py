@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
 STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order they are appended
+# What dstack does once the sessions are over, in this order: push the branch and open its
+# pull request, wait for CI, merge, and list the issue in the release pull request. The
+# pipeline writes each step into the run's log as a `PIPELINE_EVENT` line.
+AFTER_AGENT = ("pr", "ci", "merge", "release")
+PIPELINE_EVENT = "dstack"
 # What the diagram calls each stage: the review is of the pull request, after implementation.
-STAGE_TITLES = {"implement": "implement", "review": "PR review", "fix": "fix"}
+STAGE_TITLES = {
+    "implement": "implement",
+    "review": "PR review",
+    "fix": "fix",
+    "pr": "push + PR",
+    "ci": "CI",
+    "merge": "merge",
+    "release": "release PR",
+}
+STATUSES: frozenset[str] = frozenset({"pending", "running", "done", "failed", "skipped"})
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
 LABEL_LIMIT = 80
@@ -131,6 +145,11 @@ class _Run:
         self.session: str | None = None  # the name of the session being read, if it gave one
         # "Started" edges: the caller that started a skill or sub-agent, to that node.
         self.edges: list[dict[str, str]] = []
+        # What the pipeline did after the sessions, per stage: its status, and the pull
+        # request it is about, when it names one.
+        self.after: dict[str, tuple[Status, str | None]] = {
+            name: ("pending", None) for name in AFTER_AGENT
+        }
 
     @property
     def stage(self) -> _Stage | None:
@@ -139,6 +158,9 @@ class _Run:
 
     def read(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if kind == PIPELINE_EVENT:
+            self._pipeline_step(event)
+            return
         self._follow_session(event)
         stage = self.stage
         if stage is None:
@@ -261,34 +283,48 @@ class _Run:
             stage.background.add(call_id)  # its call's answer, if any is still to come, says less
             node["status"] = "done" if event.get("status") == "completed" else "failed"
 
+    def _pipeline_step(self, event: dict[str, Any]) -> None:
+        """A step the pipeline took after the sessions: which stage, and how it went."""
+        name, status, url = event.get("stage"), event.get("status"), event.get("url")
+        if name not in self.after or status not in STATUSES:
+            return
+        known = self.after[name][1]
+        self.after[name] = (cast(Status, status), url if isinstance(url, str) and url else known)
+
     def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
 
     def diagram(self, live: bool) -> Diagram:
         """The run as read so far. What `live` decides is worked out for this diagram
         only, so a log can be read on after a diagram of it was asked for."""
+        recorded: list[tuple[str, Status, str | None]] = [
+            (stage.name, stage.status, None) for stage in self.stages
+        ]
+        for name, (status, url) in self.after.items():
+            recorded.append((name, status, url))
+        shown = _shown([status for _, status, _ in recorded], live)
         stages: list[dict[str, Any]] = []
         nodes: list[Node] = []
         active: dict[str, str] | None = None
-        for stage in self.stages:
-            status = stage.status
-            if not live and status == "running":
-                status = "failed"  # interrupted
-            elif not live and status == "pending":
-                status = "skipped"
+        for stage, status in zip(self.stages, shown):
             for node in stage.nodes:
                 waiting = node is stage.root or node["status"] == "running"
-                shown: Status = status if waiting else node["status"]
-                nodes.append({**node, "status": shown, "commands": list(node["commands"])})
+                node_status: Status = status if waiting else node["status"]
+                nodes.append({**node, "status": node_status, "commands": list(node["commands"])})
             if status == "running" and stage.active is not None:
                 active = {"node": stage.active["id"], "command": stage.active["commands"][-1]}
+        roots = {stage.name: stage.root["id"] for stage in self.stages}
+        durations = {stage.name: stage.duration_ms for stage in self.stages}
+        for (name, _, url), status in zip(recorded, shown):
             stages.append(
                 {
-                    "name": stage.name,
-                    "title": STAGE_TITLES[stage.name],
+                    "name": name,
+                    "title": STAGE_TITLES[name],
                     "status": status,
-                    "root": stage.root["id"],
-                    "duration_ms": stage.duration_ms,
+                    # The stages after the sessions have no node of their own.
+                    "root": roots.get(name),
+                    "duration_ms": durations.get(name),
+                    "url": url,  # the pull request the stage is about, when it names one
                 }
             )
         return {
@@ -340,6 +376,23 @@ class _Run:
             if _any(left_blocking):
                 return "failed"
         return "done"
+
+
+def _shown(statuses: list[Status], live: bool) -> list[Status]:
+    """The stages' statuses as the diagram shows them.
+
+    A stage that never started was skipped once a later one has started, or once the run
+    has ended. In a run that has ended, a stage still at work was interrupted.
+    """
+    shown: list[Status] = []
+    for index, status in enumerate(statuses):
+        later = any(after not in ("pending", "skipped") for after in statuses[index + 1 :])
+        if status == "pending" and (later or not live):
+            status = "skipped"
+        elif status == "running" and not live:
+            status = "failed"
+        shown.append(status)
+    return shown
 
 
 def _any(findings: Any) -> bool:

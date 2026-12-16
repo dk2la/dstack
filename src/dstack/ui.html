@@ -328,6 +328,8 @@
   /* The node at work: the working colour and a gentle pulse. */
   #graph .node.active { --status: var(--status-working); }
   #graph .node.active .card { stroke: var(--status-working); stroke-width: 2; animation: pulse 2s ease-in-out infinite; }
+  /* A stage with no session of its own (push + PR, CI, merge, release PR) at work. */
+  #graph .node.stage.s-running .card { stroke: var(--status-working); stroke-width: 2; animation: pulse 2s ease-in-out infinite; }
   @keyframes pulse {
     50% { stroke-opacity: 0.3; }
   }
@@ -783,7 +785,8 @@
       if (!root) {
         root = {
           id: "stage:" + stage.name, stage: stage.name, kind: "stage",
-          label: stage.title || stage.name, status: stage.status
+          label: stage.title || stage.name, status: stage.status,
+          url: typeof stage.url === "string" ? stage.url : null
         };
         byId[root.id] = root;
         nodes.push(root);
@@ -1168,14 +1171,22 @@
 
   // ---- The node panel: what an opened node did, beside the graph. ----
 
+  // What the panel says of a stage with no session: the pull request it is about, if any.
+  function stageNote(node) {
+    if (!node.url) return element("p", "muted", "Nothing was recorded for this stage.");
+    var note = element("p", "", "Pull request: ");
+    note.appendChild(link("", node.url, node.url));
+    return note;
+  }
+
   // Fill the panel for `node`: its title, and the list of what it ran.
   function renderNodePanel(node, run) {
     var commands = Array.isArray(node.commands) ? node.commands : [];
     nodePanelTitle.replaceChildren(caption(node, false), element("span", "count",
       !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
     if (!commands.length) {
-      nodePanelBody.replaceChildren(element("p", "muted", node.kind === "stage"
-        ? "Nothing was recorded for this stage." : "No commands were recorded for this node."));
+      nodePanelBody.replaceChildren(node.kind === "stage" ? stageNote(node)
+        : element("p", "muted", "No commands were recorded for this node."));
       return;
     }
     var list = element("ol");
