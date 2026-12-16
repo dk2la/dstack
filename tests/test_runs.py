@@ -393,6 +393,18 @@ def test_a_working_card_carries_the_stage_its_run_has_got_to_and_when_it_started
     assert page.cards("working")[0]["stage"] == "review"
 
 
+def test_a_working_cards_stage_is_the_pr_review_while_it_runs_after_the_pull_request_opened(page: Page):
+    """The pipeline opens the pull request before the PR review, so the review is where a
+    run has got to although push + PR is listed after it."""
+    page.github.add(DEMO, make_issue(11, labels=("agent-in-progress",)))
+    recording = (RECORDED / "real-run-merged.log").read_bytes().splitlines(keepends=True)
+    review_at_work = next(i for i, line in enumerate(recording) if b"git rev-parse origin/develop" in line)
+    run_id = page.log(DEMO, 11, "20261216-033251", "empty")
+    (page.runs / run_id).write_bytes(b"".join(recording[: review_at_work + 1]))
+
+    assert page.cards("working")[0]["stage"] == "review"
+
+
 def test_a_card_without_a_run_has_no_stage_and_no_start_time(page: Page):
     page.github.add(DEMO, make_issue(7))
 

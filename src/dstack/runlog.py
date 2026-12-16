@@ -14,6 +14,9 @@ STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order t
 # pipeline writes each step into the run's log as a `PIPELINE_EVENT` line.
 AFTER_AGENT = ("pr", "ci", "merge", "release")
 PIPELINE_EVENT = "dstack"
+# The order the pipeline takes the stages in: it pushes and opens the pull request before
+# the PR review. The diagram lists them as `STAGES + AFTER_AGENT`.
+PIPELINE_ORDER = ("implement", "pr", "review", "fix", "ci", "merge", "release")
 # What the diagram calls each stage: the review is of the pull request, after implementation.
 STAGE_TITLES = {
     "implement": "implement",
@@ -184,6 +187,11 @@ class _Stage:
         self.waiting: dict[str, tuple[ToolStep, datetime | None]] = {}
         self.active: Node | None = None  # the node that last received a step
         self.tallies: dict[str, _Tally] = {self.root["id"]: _Tally()}  # per node id
+        # The output tokens the session's messages of this turn carried, per message:
+        # streamed messages carry only their first few. Each turn's result reports the
+        # session's own (sub-agents aside); the root takes what the messages lacked.
+        self.turn_output: dict[str, int] = {}
+        self.unstreamed_output = 0
         self.senders: dict[str, _Tally] = {}  # the tally of each message's sender
 
 
@@ -304,6 +312,11 @@ class _Run:
             if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                 stage.cost_usd = float(cost)
             stage.windows.update(_windows(event.get("modelUsage")))
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                streamed = sum(stage.turn_output.values())
+                stage.unstreamed_output += max(0, _tokens(usage, "output_tokens") - streamed)
+            stage.turn_output = {}
             # A session answers once per turn; the pipeline reads the last answer given.
             answer = event.get("structured_output")
             if isinstance(answer, dict):
@@ -376,7 +389,10 @@ class _Run:
             if isinstance(message_id, str):
                 stage.senders[message_id] = tally
         input_tokens, cache_read = _tokens(usage, "input_tokens"), _tokens(usage, "cache_read_input_tokens")
-        tally.count(message_id, (input_tokens, _tokens(usage, "output_tokens"), cache_read))
+        output_tokens = _tokens(usage, "output_tokens")
+        tally.count(message_id, (input_tokens, output_tokens, cache_read))
+        if event.get("parent_tool_use_id") is None and isinstance(message_id, str):
+            stage.turn_output[message_id] = output_tokens
         # The context the message was sent in belongs to its sub-agent, or the session.
         model = message.get("model")
         if isinstance(model, str) and model != SYNTHETIC_MODEL:
@@ -493,7 +509,7 @@ class _Run:
         ]
         for name, (status, url) in self.after.items():
             recorded.append((name, status, url))
-        shown = _shown([status for _, status, _ in recorded], live)
+        shown = _shown([(name, status) for name, status, _ in recorded], live)
         stages: list[dict[str, Any]] = []
         nodes: list[Node] = []
         active: dict[str, Any] | None = None
@@ -548,7 +564,7 @@ class _Run:
             duration = stage.duration_ms  # the time of the session's turns
         return {
             "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+            "output_tokens": output_tokens + (stage.unstreamed_output if node is stage.root else 0),
             "cache_read_tokens": cache_read,
             "duration_ms": tally.span_ms() if duration is None else duration,
             "steps": len(node["steps"]),
@@ -601,15 +617,20 @@ class _Run:
         return "done"
 
 
-def _shown(statuses: list[Status], live: bool) -> list[Status]:
+def _shown(statuses: list[tuple[str, Status]], live: bool) -> list[Status]:
     """The stages' statuses as the diagram shows them.
 
-    A stage that never started was skipped once a later one has started, or once the run
-    has ended. In a run that has ended, a stage still at work was interrupted.
+    A stage that never started was skipped once one the pipeline takes after it has
+    started, or once the run has ended. In a run that has ended, a stage still at work
+    was interrupted.
     """
     shown: list[Status] = []
-    for index, status in enumerate(statuses):
-        later = any(after not in ("pending", "skipped") for after in statuses[index + 1 :])
+    for name, status in statuses:
+        later = any(
+            after not in ("pending", "skipped")
+            for other, after in statuses
+            if PIPELINE_ORDER.index(other) > PIPELINE_ORDER.index(name)
+        )
         if status == "pending" and (later or not live):
             status = "skipped"
         elif status == "running" and not live:

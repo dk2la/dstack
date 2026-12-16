@@ -1196,10 +1196,37 @@ def tokens(spent: dict[str, Any]) -> tuple[int, int, int]:
 def test_a_nodes_tokens_are_those_of_the_messages_it_sent_each_counted_once():
     diagram = parse_log(recorded("real-run-whole"))
 
-    # The implement session's own two messages before its first skill took over.
-    assert tokens(spend(diagram, "implement")) == (4, 26, 35405)
+    # The implement session's own two messages before its first skill took over (its
+    # output tokens are also what its messages lacked: see the test below).
+    implement = spend(diagram, "implement")
+    assert (implement["input_tokens"], implement["cache_read_tokens"]) == (4, 35405)
     # The standards reviewer's three messages, told apart by the call that started it.
     assert tokens(spend(diagram, "implement-3")) == (6, 45, 70337)
+
+
+def test_a_sessions_output_tokens_add_up_to_what_its_results_report():
+    """The log carries each message as it streamed, with only the first few of its output
+    tokens; the session's result reports them all. What is missing goes to the session
+    itself: its skills keep what their messages carried, its sub-agents are not in it."""
+    diagram = parse_log(recorded("real-run-whole"))
+
+    def output(*ids: str) -> int:
+        return sum(spend(diagram, id)["output_tokens"] for id in ids)
+
+    assert output("implement", "implement-1", "implement-2") == 20476
+    assert output("review") == 4458
+    assert output("fix") == 10760
+    # The sub-agents' own messages are not in their session's result.
+    assert tokens(spend(diagram, "implement-3")) == (6, 45, 70337)
+
+
+def test_a_sessions_turns_each_add_the_output_their_result_reports():
+    diagram = parse_log(recorded("spec-run"))
+
+    # The session itself and the code review skill it ran; the other skills ran inside
+    # the tickets' sub-agents.
+    main = ("implement", "implement-13")
+    assert sum(spend(diagram, id)["output_tokens"] for id in main) == 2350 + 2234 + 4540
 
 
 def test_a_nodes_steps_and_duration_are_counted():
@@ -1380,3 +1407,45 @@ def test_a_session_cut_before_its_result_has_no_cost_and_lasts_as_long_as_its_ev
     assert implement["duration_ms"] == 657055
     assert context(diagram, "implement") == {"tokens": 91984, "window": 1_000_000, "fill": 0.091984}
     assert diagram["spend"]["cost_usd"] is None
+
+
+# -- the pipeline's own order: push + PR comes before the PR review -------------
+
+
+def real_merged_up_to(last: str) -> bytes:
+    """The recorded single-issue run on the e2e repo, merged end to end, cut after the
+    first line holding `last`."""
+    lines = recorded("real-run-merged").splitlines(keepends=True)
+    end = next(index for index, line in enumerate(lines) if last.encode() in line)
+    return b"".join(lines[: end + 1])
+
+
+def all_stages(diagram: dict[str, Any]) -> dict[str, str]:
+    return {stage["name"]: stage["status"] for stage in diagram["stages"]}
+
+
+def test_a_live_run_that_opened_its_pull_request_still_has_its_pr_review_and_fix_to_come():
+    """The pipeline pushes and opens the pull request before the PR review runs."""
+    diagram = parse_log(real_merged_up_to('"stage": "pr", "status": "done"'), live=True)
+
+    assert all_stages(diagram) == {
+        "implement": "done", "review": "pending", "fix": "pending",
+        "pr": "done", "ci": "pending", "merge": "pending", "release": "pending",
+    }  # fmt: skip
+
+
+def test_a_live_run_whose_pr_review_is_at_work_still_has_its_fix_to_come():
+    diagram = parse_log(real_merged_up_to("git rev-parse origin/develop"), live=True)
+
+    assert all_stages(diagram)["review"] == "running"
+    assert all_stages(diagram)["fix"] == "pending"
+
+
+def test_a_real_run_merged_end_to_end_skipped_only_the_fix_and_the_ci_it_did_not_have():
+    diagram = parse_log(recorded("real-run-merged"))
+
+    assert diagram["outcome"] == "done"
+    assert all_stages(diagram) == {
+        "implement": "done", "review": "done", "fix": "skipped",
+        "pr": "done", "ci": "skipped", "merge": "done", "release": "done",
+    }  # fmt: skip
