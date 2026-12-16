@@ -441,3 +441,73 @@ def test_what_follows_the_agent_is_skipped_once_a_run_with_nothing_known_of_it_h
     run = page.run(run_id)
 
     assert after_agent(run) == ["skipped"] * 4
+
+
+def after_the_sessions(page: Page, run_id: str, *steps: tuple[str, str, Any]) -> None:
+    """Append what the pipeline writes into a run's log once the sessions are over."""
+    with (page.runs / run_id).open("a") as log:
+        for stage, status, url in steps:
+            log.write(json.dumps({"type": "dstack", "stage": stage, "status": status, "url": url}) + "\n")
+
+
+PR_URL = "https://github.com/dk2la/demo/pull/12"
+RELEASE_URL = "https://github.com/dk2la/demo/pull/3"
+
+
+def test_a_merged_run_shows_its_pr_ci_merge_and_release_done_with_their_pull_requests(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(
+        page, run_id,
+        ("pr", "running", None), ("pr", "done", PR_URL),
+        ("ci", "running", PR_URL), ("ci", "done", PR_URL),
+        ("merge", "running", PR_URL), ("merge", "done", PR_URL),
+        ("release", "running", None), ("release", "done", RELEASE_URL),
+    )  # fmt: skip
+
+    run = page.run(run_id)
+
+    assert [(stage["status"], stage["url"]) for stage in run["stages"][3:]] == [
+        ("done", PR_URL), ("done", PR_URL), ("done", PR_URL), ("done", RELEASE_URL)
+    ]  # fmt: skip
+    assert run["outcome"] == "done"
+
+
+def test_a_live_run_waiting_for_ci_shows_ci_running_and_the_fix_it_never_needed_skipped(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "running", PR_URL))
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert statuses(run)["fix"] == "skipped"
+    assert after_agent(run) == ["done", "running", "pending", "pending"]
+
+
+def test_a_run_whose_ci_failed_failed_and_was_never_merged(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "running", PR_URL), ("ci", "failed", PR_URL))
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["done", "failed", "skipped", "skipped"]
+    assert run["outcome"] == "failed"
+
+
+def test_a_step_after_the_sessions_that_never_finished_in_an_ended_run_failed(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("pr", "done", PR_URL), ("ci", "done", PR_URL), ("merge", "running", PR_URL))
+
+    run = page.run(run_id)
+
+    assert after_agent(run) == ["done", "done", "failed", "skipped"]
+    assert run["outcome"] == "failed"
+
+
+def test_a_step_the_log_cannot_read_is_left_out(page: Page):
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    after_the_sessions(page, run_id, ("deploy", "done", None), ("pr", "exploded", None), ("pr", "done", 12))
+
+    run = page.run(run_id)
+
+    assert [(stage["status"], stage["url"]) for stage in run["stages"][3:]][0] == ("done", None)
