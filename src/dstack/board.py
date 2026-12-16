@@ -71,11 +71,12 @@ class Board:
         self,
         config: Config,
         github: GitHubReader,
+        limits: Callable[[], Limits],
         runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
-        limits: Callable[[], Limits] = lambda: UNKNOWN,
     ) -> None:
-        """`limits` gives the Claude account's Limit windows as the watcher last read them."""
+        """`limits` gives the Claude account's Limit windows as the watcher last read them;
+        reading them never fails."""
         self._config = config
         self._github = github
         # Where the run logs are; without it no card has a run.
@@ -120,10 +121,7 @@ class Board:
         once the snapshot is in place, for the watcher's hook to report.
         """
         bug: Exception | None = None
-        try:
-            self._limits = self._read_limits()
-        except Exception:  # noqa: BLE001 - the limits are only shown
-            self._limits = UNKNOWN
+        self._limits = self._read_limits()
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)

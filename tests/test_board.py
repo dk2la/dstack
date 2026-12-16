@@ -37,8 +37,8 @@ class Page:
         # The Limit windows the watcher last read; the board shows whatever they are.
         self.limits = Limits()
         self.board = Board(
-            Config(repos=[DEMO, OTHER]), self.github, self.runs, now=lambda: self.time,
-            limits=lambda: self.limits,
+            Config(repos=[DEMO, OTHER]), self.github, lambda: self.limits, self.runs,
+            now=lambda: self.time,
         )  # fmt: skip
         self.server = UiServer(self.board, port=0)
         self.server.start()
@@ -623,13 +623,13 @@ def test_a_watcher_pass_puts_the_limits_it_read_on_the_board(page: Page, tmp_pat
     def fake_claude() -> str:  # the `/usage` answer, without running Claude
         return USAGE_TEXT
 
-    usage = UsageReader(page.runs, usage=fake_claude, clock=lambda: NOW)
+    reader = UsageReader(page.runs, usage=fake_claude, clock=lambda: NOW)
     config = Config(repos=[DEMO, OTHER])
-    board = Board(config, page.github, page.runs, limits=lambda: watcher.limits)
+    board = Board(config, page.github, lambda: watcher.limits, page.runs)
     watcher = Watcher(
         config, page.github, FakeWorkspace(tmp_path), FakeAgent(),
         lambda repo, task: Outcome(repo, task.issue, "done", "ok", tmp_path / "log"),
-        FakeNotifier(), on_pass_end=board.refresh, usage=usage.read,
+        FakeNotifier(), on_pass_end=board.refresh, read_limits=reader.read,
     )  # fmt: skip
 
     watcher.poll()

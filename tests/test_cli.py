@@ -218,7 +218,7 @@ class StubWatcher:
 
 
 def empty_board() -> Board:
-    return Board(Config(repos=[DEMO]), FakeGitHub())
+    return Board(Config(repos=[DEMO]), FakeGitHub(), lambda: UNKNOWN)
 
 
 def page_url(notifier: FakeNotifier) -> str:

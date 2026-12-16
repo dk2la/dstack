@@ -180,11 +180,11 @@ class Watcher:
         on_pass_end: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.time,
         pause_file: Path | None = None,
-        usage: Callable[[], Limits] | None = None,
+        read_limits: Callable[[], Limits] | None = None,
     ) -> None:
         """`clock` is wall-clock time in seconds since the epoch: usage limits reset
         at a time of day. `pause_file` keeps a pause across restarts and shows it to
-        `dstack status`. `usage` reads the account's Limit windows, once per pass, into
+        `dstack status`. `read_limits` reads the account's Limit windows, once per pass, into
         `limits`; they are only shown, never acted on."""
         self.config = config
         self.github = github
@@ -195,7 +195,7 @@ class Watcher:
         self.tasks_per_repo = tasks_per_repo
         self.sleep = sleep
         self.on_pass_end = on_pass_end
-        self.usage = usage
+        self.read_limits = read_limits
         self.limits: Limits = UNKNOWN
         self._tasks: dict[str, list[threading.Thread]] = {}
         self._recovered: set[str] = set()
@@ -236,9 +236,9 @@ class Watcher:
                 self._poll_repo(repo)
             except Exception as error:  # noqa: BLE001 - usually the network; keep watching
                 self.notifier.line(f"{repo}: poll failed, will retry: {error}")
-        if self.usage is not None:
+        if self.read_limits is not None:
             try:
-                self.limits = self.usage()
+                self.limits = self.read_limits()
             except Exception:  # noqa: BLE001 - the limits are only shown; keep watching
                 self.limits = UNKNOWN
         if self.on_pass_end is not None:

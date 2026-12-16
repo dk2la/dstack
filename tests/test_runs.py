@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from dstack.board import Board
+from dstack.usage import UNKNOWN
 from dstack.config import Config
 from dstack.ui import UiServer
 from dstack.workspace import branch_name
@@ -29,7 +30,7 @@ class Page:
         self.github = FakeGitHub()
         self.runs = folder / "runs"
         self.runs.mkdir()
-        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, self.runs)
+        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, lambda: UNKNOWN, self.runs)
         self.server = UiServer(self.board, port=0, runs_dir=self.runs)
         self.server.start()
 
