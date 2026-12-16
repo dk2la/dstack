@@ -1106,3 +1106,122 @@ def test_a_run_whose_sessions_reported_nothing_has_no_cost_and_no_tokens():
 
     assert diagram["spend"]["cost_usd"] is None
     assert tokens(diagram["spend"]) == (0, 0, 0)
+
+
+def context(diagram: dict[str, Any], node_id: str) -> dict[str, Any] | None:
+    return next(node for node in diagram["nodes"] if node["id"] == node_id)["context"]
+
+
+def test_sessions_and_sub_agents_carry_the_context_fill_of_their_last_message():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    # input + cache read + cache creation tokens of the last message sent there, over
+    # the context window the session's result reports.
+    assert context(diagram, "implement") == {"tokens": 2 + 91468 + 514, "window": 1_000_000, "fill": 0.091984}
+    assert context(diagram, "review") == {"tokens": 2 + 37821 + 14156, "window": 1_000_000, "fill": 0.051979}
+    assert context(diagram, "fix") == {"tokens": 2 + 57576 + 489, "window": 1_000_000, "fill": 0.058067}
+    # A sub-agent's own messages, not its caller's.
+    assert context(diagram, "implement-3") == {"tokens": 2 + 46392 + 3659, "window": 1_000_000, "fill": 0.050053}
+    assert context(diagram, "implement-4") == {"tokens": 2 + 49714 + 942, "window": 1_000_000, "fill": 0.050658}
+
+
+def test_a_skill_has_no_context_fill_of_its_own():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    assert context(diagram, "implement-1") is None
+    assert context(diagram, "implement-2") is None
+
+
+def test_a_sub_agent_on_another_model_is_measured_against_that_models_window():
+    """The result names the model without the date its messages carry."""
+    diagram = parse_log(recorded("parallel-background"))
+
+    assert context(diagram, "implement") == {"tokens": 3, "window": 200_000, "fill": 0.000015}
+    assert context(diagram, "implement-1") == {"tokens": 10, "window": 200_000, "fill": 0.00005}
+
+
+def message(tokens: int, model: str = "claude-sonnet-4-6", parent: str | None = None) -> dict[str, object]:
+    return {
+        "type": "assistant",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {
+            "id": f"msg-{tokens}",
+            "model": model,
+            "content": [{"type": "text", "text": "working"}],
+            "usage": {"input_tokens": tokens, "cache_read_input_tokens": 0, "output_tokens": 1},
+        },
+    }
+
+
+def result_with_window(window: int) -> dict[str, object]:
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "session_id": "s",
+        "total_cost_usd": 0.5,
+        "modelUsage": {"claude-sonnet-4-6": {"contextWindow": window}},
+    }
+
+
+def test_before_its_result_a_session_is_measured_against_a_window_of_a_million():
+    live = parse_log(events(message(50_000)), live=True)
+    ended = parse_log(events(message(50_000), result_with_window(200_000)))
+
+    assert context(live, "implement") == {"tokens": 50_000, "window": 1_000_000, "fill": 0.05}
+    assert context(ended, "implement") == {"tokens": 50_000, "window": 200_000, "fill": 0.25}
+
+
+def test_a_message_claude_made_up_itself_does_not_count_as_context():
+    synthetic = message(0, model="<synthetic>")
+
+    diagram = parse_log(events(message(50_000), synthetic), live=True)
+
+    assert context(diagram, "implement") == {"tokens": 50_000, "window": 1_000_000, "fill": 0.05}
+
+
+def test_a_session_that_sent_nothing_has_no_context_fill():
+    assert context(parse_log(recorded("real-usage-limit")), "implement") is None
+
+
+def test_the_run_carries_the_context_fill_of_its_main_session_the_one_last_at_work():
+    whole = recorded("real-run-whole")
+    # Cut inside the review session, while its sub-agents work.
+    during_review = whole[: whole.index(b"Show test diff and project config")]
+
+    assert parse_log(whole)["context"] == context(parse_log(whole), "fix")
+    live = parse_log(during_review, live=True)
+    assert live["context"] == context(live, "review")
+    assert live["context"] == {"tokens": 2 + 37251 + 570, "window": 1_000_000, "fill": 0.037823}
+
+
+def test_a_run_with_no_session_has_no_context_fill():
+    assert parse_log(b"")["context"] is None
+
+
+def test_a_real_log_cut_anywhere_only_ever_loses_spend():
+    whole = recorded("real-run-whole")
+    full = {node["id"]: node["spend"] for node in parse_log(whole, live=True)["nodes"]}
+
+    for end in range(0, len(whole), 25_013):
+        for node in parse_log(whole[:end], live=True)["nodes"]:
+            spent = node["spend"]
+            assert spent["input_tokens"] <= full[node["id"]]["input_tokens"]
+            assert spent["output_tokens"] <= full[node["id"]]["output_tokens"]
+            assert spent["cache_read_tokens"] <= full[node["id"]]["cache_read_tokens"]
+            assert spent["steps"] <= full[node["id"]]["steps"]
+
+
+def test_a_session_cut_before_its_result_has_no_cost_and_lasts_as_long_as_its_events_show():
+    whole = recorded("real-run-whole")
+    cut = whole[: whole.rfind(b"\n", 0, whole.index(b'"type":"result"')) + 1]
+
+    diagram = parse_log(cut)
+
+    implement = spend(diagram, "implement")
+    assert implement["cost_usd"] is None
+    # From its first event, a hook at 21:44:03.782, to its last, at 21:55:00.837.
+    assert implement["duration_ms"] == 657055
+    assert context(diagram, "implement") == {"tokens": 91984, "window": 1_000_000, "fill": 0.091984}
+    assert diagram["spend"]["cost_usd"] is None

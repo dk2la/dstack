@@ -13,6 +13,10 @@ STAGES = ("implement", "review", "fix")  # the sessions of a run, in the order t
 STAGE_TITLES = {"implement": "implement", "review": "PR review", "fix": "fix"}
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
+# The context window of a model the session's result has not named yet: every model's
+# window today.
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+SYNTHETIC_MODEL = "<synthetic>"  # what Claude Code names a message it made up itself
 LABEL_LIMIT = 80
 COMMAND_LIMIT = 160
 # The argument that says what a command did, the first one a call has: the shell
@@ -37,6 +41,18 @@ class Node(TypedDict):
     # have one.
     group: str | None
     spend: Spend
+    # How full its context is: only sessions and sub-agents have a context of their own,
+    # and only once they have sent a message.
+    context: ContextFill | None
+
+
+class ContextFill(TypedDict):
+    """The input, cache-read and cache-creation tokens of the last message sent in a
+    context, over the model's context window; `fill` is the share, from 0 to 1."""
+
+    tokens: int
+    window: int
+    fill: float
 
 
 class Spend(TypedDict):
@@ -115,6 +131,7 @@ class _Stage:
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
         self.cost_usd: float | None = None  # the API-equivalent cost its last result reported
+        self.windows: dict[str, int] = {}  # each model's context window, from its last result
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
@@ -142,6 +159,8 @@ class _Tally:
         self.start: float | None = None
         self.end: float | None = None
         self.reported_ms: int | None = None  # the duration Claude reported, if it did
+        # The context of the last message sent in its context: tokens, and the model.
+        self.context: tuple[int, str] | None = None
 
     def touch(self, at: float | None) -> None:
         if at is not None:
@@ -174,6 +193,7 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "ticket": None,
         "group": None,
         "spend": _no_spend(),
+        "context": None,
     }
 
 
@@ -232,6 +252,7 @@ class _Run:
             cost = event.get("total_cost_usd")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                 stage.cost_usd = float(cost)
+            stage.windows.update(_windows(event.get("modelUsage")))
             # A session answers once per turn; the pipeline reads the last answer given.
             answer = event.get("structured_output")
             if isinstance(answer, dict):
@@ -295,10 +316,15 @@ class _Run:
             tally = stage.tallies[self._caller(stage, event.get("parent_tool_use_id"))["id"]]
             if isinstance(message_id, str):
                 stage.senders[message_id] = tally
-        tally.count(
-            message_id,
-            (_tokens(usage, "input_tokens"), _tokens(usage, "output_tokens"), _tokens(usage, "cache_read_input_tokens")),
-        )
+        input_tokens, cache_read = _tokens(usage, "input_tokens"), _tokens(usage, "cache_read_input_tokens")
+        tally.count(message_id, (input_tokens, _tokens(usage, "output_tokens"), cache_read))
+        # The context the message was sent in belongs to its sub-agent, or the session.
+        model = message.get("model")
+        if isinstance(model, str) and model != SYNTHETIC_MODEL:
+            parent = event.get("parent_tool_use_id")
+            owner = stage.agents.get(parent, stage.root) if isinstance(parent, str) else stage.root
+            filled = input_tokens + cache_read + _tokens(usage, "cache_creation_input_tokens")
+            stage.tallies[owner["id"]].context = (filled, model)
 
     def _caller(self, stage: _Stage, parent: Any) -> Node:
         """The node at work where a call is made: the skill last triggered there; before
@@ -400,6 +426,7 @@ class _Run:
                         "status": shown,
                         "commands": list(node["commands"]),
                         "spend": self._spend(stage, node),
+                        "context": _context(stage, stage.tallies[node["id"]]),
                     }
                 )
             if status == "running" and stage.active is not None:
@@ -417,6 +444,8 @@ class _Run:
             "outcome": self._outcome(live, [stage["status"] for stage in stages]),
             # What the whole run consumed: the sum of its nodes' Spend.
             "spend": _total(nodes),
+            # The Context fill of the main session last at work.
+            "context": self._main_context(),
             "stages": stages,
             # The node at work in the stage still running, and what it is doing now.
             "active": active,
@@ -438,6 +467,10 @@ class _Run:
             "steps": len(node["commands"]),
             "cost_usd": stage.cost_usd if node is stage.root else None,
         }
+
+    def _main_context(self) -> ContextFill | None:
+        stage = self.stage or (self.stages[-1] if self.sessions_seen else None)
+        return None if stage is None else _context(stage, stage.tallies[stage.root["id"]])
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
         """How the run ended, as far as its log can tell: what followed the sessions
@@ -519,6 +552,35 @@ _Number = TypeVar("_Number", int, float)
 
 def _add(total: _Number | None, more: _Number | None) -> _Number | None:
     return total if more is None else more if total is None else total + more
+
+
+def _context(stage: _Stage, tally: _Tally) -> ContextFill | None:
+    if tally.context is None:
+        return None
+    tokens, model = tally.context
+    window = _window(stage.windows, model)
+    return {"tokens": tokens, "window": window, "fill": round(tokens / window, 6)}
+
+
+def _window(windows: dict[str, int], model: str) -> int:
+    """A model's context window, as its session's result reported it. The result may
+    name the model without the date its messages carry."""
+    if model in windows:
+        return windows[model]
+    named = [name for name in windows if model.startswith(name)]
+    return windows[max(named, key=len)] if named else DEFAULT_CONTEXT_WINDOW
+
+
+def _windows(usage: Any) -> dict[str, int]:
+    """The context window of each model in a result's `modelUsage`."""
+    if not isinstance(usage, dict):
+        return {}
+    windows: dict[str, int] = {}
+    for model, used in usage.items():
+        window = used.get("contextWindow") if isinstance(used, dict) else None
+        if isinstance(model, str) and isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            windows[model] = window
+    return windows
 
 
 def _time(event: dict[str, Any]) -> float | None:
