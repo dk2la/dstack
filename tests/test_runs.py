@@ -111,6 +111,15 @@ def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
     assert [edge["from"] for edge in run["edges"]] == ["implement", "implement"]
 
 
+def test_a_run_carries_its_spend_and_its_main_sessions_context_fill(page: Page):
+    run = page.run(page.log(DEMO, 17, "20261212-224353", "real-run-whole"))
+
+    assert run["spend"]["cost_usd"] == pytest.approx(3.878229 + 2.3002896 + 1.416779)
+    assert run["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    sessions = [node for node in run["nodes"] if node["kind"] == "session"]
+    assert [node["spend"]["duration_ms"] for node in sessions] == [654307, 217003, 255950]
+
+
 def test_a_runs_repo_issue_and_start_time_come_from_its_log_file(page: Page):
     run = page.run(page.log(OTHER, 31, "20261130-235901"))
 
