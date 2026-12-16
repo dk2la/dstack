@@ -312,7 +312,7 @@ def _face(
         "stage": stage,
         "started_at": started_at,
         # A working card's run: how full its main session's context is, as the run read
-        # gives it ({tokens, window, fill}), or None. Read again on every refresh.
+        # gives it ({tokens, context_window, fill}), or None. Read again on every refresh.
         "context": context,
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.

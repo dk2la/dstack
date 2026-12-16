@@ -1299,12 +1299,12 @@ def test_sessions_and_sub_agents_carry_the_context_fill_of_their_last_message():
 
     # input + cache read + cache creation tokens of the last message sent there, over
     # the context window the session's result reports.
-    assert context(diagram, "implement") == {"tokens": 2 + 91468 + 514, "window": 1_000_000, "fill": 0.091984}
-    assert context(diagram, "review") == {"tokens": 2 + 37821 + 14156, "window": 1_000_000, "fill": 0.051979}
-    assert context(diagram, "fix") == {"tokens": 2 + 57576 + 489, "window": 1_000_000, "fill": 0.058067}
+    assert context(diagram, "implement") == {"tokens": 2 + 91468 + 514, "context_window": 1_000_000, "fill": 0.091984}
+    assert context(diagram, "review") == {"tokens": 2 + 37821 + 14156, "context_window": 1_000_000, "fill": 0.051979}
+    assert context(diagram, "fix") == {"tokens": 2 + 57576 + 489, "context_window": 1_000_000, "fill": 0.058067}
     # A sub-agent's own messages, not its caller's.
-    assert context(diagram, "implement-3") == {"tokens": 2 + 46392 + 3659, "window": 1_000_000, "fill": 0.050053}
-    assert context(diagram, "implement-4") == {"tokens": 2 + 49714 + 942, "window": 1_000_000, "fill": 0.050658}
+    assert context(diagram, "implement-3") == {"tokens": 2 + 46392 + 3659, "context_window": 1_000_000, "fill": 0.050053}
+    assert context(diagram, "implement-4") == {"tokens": 2 + 49714 + 942, "context_window": 1_000_000, "fill": 0.050658}
 
 
 def test_a_skill_has_no_context_fill_of_its_own():
@@ -1318,8 +1318,8 @@ def test_a_sub_agent_on_another_model_is_measured_against_that_models_window():
     """The result names the model without the date its messages carry."""
     diagram = parse_log(recorded("parallel-background"))
 
-    assert context(diagram, "implement") == {"tokens": 3, "window": 200_000, "fill": 0.000015}
-    assert context(diagram, "implement-1") == {"tokens": 10, "window": 200_000, "fill": 0.00005}
+    assert context(diagram, "implement") == {"tokens": 3, "context_window": 200_000, "fill": 0.000015}
+    assert context(diagram, "implement-1") == {"tokens": 10, "context_window": 200_000, "fill": 0.00005}
 
 
 def message(tokens: int, model: str = "claude-sonnet-4-6", parent: str | None = None) -> dict[str, object]:
@@ -1351,8 +1351,8 @@ def test_before_its_result_a_session_is_measured_against_a_window_of_a_million()
     live = parse_log(events(message(50_000)), live=True)
     ended = parse_log(events(message(50_000), result_with_window(200_000)))
 
-    assert context(live, "implement") == {"tokens": 50_000, "window": 1_000_000, "fill": 0.05}
-    assert context(ended, "implement") == {"tokens": 50_000, "window": 200_000, "fill": 0.25}
+    assert context(live, "implement") == {"tokens": 50_000, "context_window": 1_000_000, "fill": 0.05}
+    assert context(ended, "implement") == {"tokens": 50_000, "context_window": 200_000, "fill": 0.25}
 
 
 def test_a_message_claude_made_up_itself_does_not_count_as_context():
@@ -1360,7 +1360,7 @@ def test_a_message_claude_made_up_itself_does_not_count_as_context():
 
     diagram = parse_log(events(message(50_000), synthetic), live=True)
 
-    assert context(diagram, "implement") == {"tokens": 50_000, "window": 1_000_000, "fill": 0.05}
+    assert context(diagram, "implement") == {"tokens": 50_000, "context_window": 1_000_000, "fill": 0.05}
 
 
 def test_a_session_that_sent_nothing_has_no_context_fill():
@@ -1375,7 +1375,7 @@ def test_the_run_carries_the_context_fill_of_its_main_session_the_one_last_at_wo
     assert parse_log(whole)["context"] == context(parse_log(whole), "fix")
     live = parse_log(during_review, live=True)
     assert live["context"] == context(live, "review")
-    assert live["context"] == {"tokens": 2 + 37251 + 570, "window": 1_000_000, "fill": 0.037823}
+    assert live["context"] == {"tokens": 2 + 37251 + 570, "context_window": 1_000_000, "fill": 0.037823}
 
 
 def test_a_run_with_no_session_has_no_context_fill():
@@ -1405,7 +1405,7 @@ def test_a_session_cut_before_its_result_has_no_cost_and_lasts_as_long_as_its_ev
     assert implement["cost_usd"] is None
     # From its first event, a hook at 21:44:03.782, to its last, at 21:55:00.837.
     assert implement["duration_ms"] == 657055
-    assert context(diagram, "implement") == {"tokens": 91984, "window": 1_000_000, "fill": 0.091984}
+    assert context(diagram, "implement") == {"tokens": 91984, "context_window": 1_000_000, "fill": 0.091984}
     assert diagram["spend"]["cost_usd"] is None
 
 

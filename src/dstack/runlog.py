@@ -108,7 +108,7 @@ class ContextFill(TypedDict):
     context, over the model's context window; `fill` is the share, from 0 to 1."""
 
     tokens: int
-    window: int
+    context_window: int
     fill: float
 
 
@@ -175,7 +175,7 @@ class _Stage:
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
         self.cost_usd: float | None = None  # the API-equivalent cost its last result reported
-        self.windows: dict[str, int] = {}  # each model's context window, from its last result
+        self.context_windows: dict[str, int] = {}  # each model's context window, from its last result
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
@@ -201,9 +201,9 @@ class _Tally:
     """What a node consumed so far, as read; its Spend is worked out from it."""
 
     def __init__(self) -> None:
-        # Usage per message: input, output and cache-read tokens. A message is logged
-        # once per content block; the copies carry the same usage, so a message
-        # counts once, with the usage it was last logged with.
+        # Spend per message: input, output and cache-read tokens. A message is logged
+        # once per content block; the copies carry the same token counts, so a message
+        # counts once, with the counts it was last logged with.
         self.messages: dict[str, tuple[int, int, int]] = {}
         self.tokens = (0, 0, 0)  # the sum over its messages
         # When it was first and last at work, in milliseconds, from the events' times.
@@ -221,15 +221,15 @@ class _Tally:
     def span_ms(self) -> int | None:
         return None if self.start is None or self.end is None else round(self.end - self.start)
 
-    def count(self, message_id: Any, usage: tuple[int, int, int]) -> None:
+    def count(self, message_id: Any, tokens: tuple[int, int, int]) -> None:
         before = (0, 0, 0)
         if isinstance(message_id, str) and message_id:
             before = self.messages.get(message_id, before)
-            self.messages[message_id] = usage
+            self.messages[message_id] = tokens
         self.tokens = (
-            self.tokens[0] + usage[0] - before[0],
-            self.tokens[1] + usage[1] - before[1],
-            self.tokens[2] + usage[2] - before[2],
+            self.tokens[0] + tokens[0] - before[0],
+            self.tokens[1] + tokens[1] - before[1],
+            self.tokens[2] + tokens[2] - before[2],
         )
 
 
@@ -288,7 +288,7 @@ class _Run:
             return
         self._touch(stage, event)
         if kind == "assistant":
-            self._usage(stage, event)
+            self._count_spend(stage, event)
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
                     self._call(stage, block, event)
@@ -313,7 +313,7 @@ class _Run:
             cost = event.get("total_cost_usd")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                 stage.cost_usd = float(cost)
-            stage.windows.update(_windows(event.get("modelUsage")))
+            stage.context_windows.update(_context_windows(event.get("modelUsage")))
             usage = event.get("usage")
             if isinstance(usage, dict):
                 streamed = sum(stage.turn_output.values())
@@ -375,7 +375,7 @@ class _Run:
             stage.tallies[agent["id"]].touch(at)
         stage.tallies[node["id"]].touch(at)
 
-    def _usage(self, stage: _Stage, event: dict[str, Any]) -> None:
+    def _count_spend(self, stage: _Stage, event: dict[str, Any]) -> None:
         """Count an assistant message's tokens for the node that sent it, the one its
         steps belong to, and note how full its context is."""
         message = event.get("message")
@@ -716,29 +716,29 @@ def _context(stage: _Stage, tally: _Tally) -> ContextFill | None:
     if tally.context is None:
         return None
     tokens, model = tally.context
-    window = _window(stage.windows, model)
-    return {"tokens": tokens, "window": window, "fill": round(tokens / window, 6)}
+    context_window = _context_window(stage.context_windows, model)
+    return {"tokens": tokens, "context_window": context_window, "fill": round(tokens / context_window, 6)}
 
 
-def _window(windows: dict[str, int], model: str) -> int:
+def _context_window(context_windows: dict[str, int], model: str) -> int:
     """A model's context window, as its session's result reported it. The result may
     name the model without the date its messages carry."""
-    if model in windows:
-        return windows[model]
-    named = [name for name in windows if model.startswith(name)]
-    return windows[max(named, key=len)] if named else DEFAULT_CONTEXT_WINDOW
+    if model in context_windows:
+        return context_windows[model]
+    named = [name for name in context_windows if model.startswith(name)]
+    return context_windows[max(named, key=len)] if named else DEFAULT_CONTEXT_WINDOW
 
 
-def _windows(usage: Any) -> dict[str, int]:
+def _context_windows(model_usage: Any) -> dict[str, int]:
     """The context window of each model in a result's `modelUsage`."""
-    if not isinstance(usage, dict):
+    if not isinstance(model_usage, dict):
         return {}
-    windows: dict[str, int] = {}
-    for model, used in usage.items():
-        window = used.get("contextWindow") if isinstance(used, dict) else None
-        if isinstance(model, str) and isinstance(window, int) and not isinstance(window, bool) and window > 0:
-            windows[model] = window
-    return windows
+    found: dict[str, int] = {}
+    for model, used in model_usage.items():
+        size = used.get("contextWindow") if isinstance(used, dict) else None
+        if isinstance(model, str) and isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            found[model] = size
+    return found
 
 
 def _event_ms(event: dict[str, Any]) -> float | None:

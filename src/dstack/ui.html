@@ -692,7 +692,7 @@
       if (context) {
         progress.appendChild(element("span", "ctx", "ctx " + percent(context.fill))).title =
           "Context fill of the main session: " + context.tokens.toLocaleString() +
-          " of " + context.window.toLocaleString() + " tokens";
+          " of " + context.context_window.toLocaleString() + " tokens";
       }
     }
     // A pull request's card already links to it; an issue's card adds the link.
@@ -1652,7 +1652,7 @@
     if (run.context) {
       runMeta.appendChild(element("span", "", "ctx " + percent(run.context.fill)))
         .title = "Context fill of the main session: " + run.context.tokens.toLocaleString() +
-          " of " + run.context.window.toLocaleString() + " tokens";
+          " of " + run.context.context_window.toLocaleString() + " tokens";
     }
   }
 

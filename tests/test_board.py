@@ -681,7 +681,7 @@ def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
     [card] = page.column("working")
 
     # The fix session's last message, over the window its result reports.
-    assert card["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert card["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
@@ -693,7 +693,7 @@ def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
     [late] = page.column("working")
 
     assert early["context"] != late["context"]
-    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert late["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_cards_stage_and_context_fill_follow_its_log_between_refreshes(page: Page):
@@ -708,7 +708,7 @@ def test_a_working_cards_stage_and_context_fill_follow_its_log_between_refreshes
 
     assert (early["stage"], early["context"]) == ("implement", None)
     assert late["stage"] == "fix"
-    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert late["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_card_without_a_run_has_no_context_fill(page: Page):
