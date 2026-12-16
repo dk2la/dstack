@@ -1045,3 +1045,64 @@ def test_a_nodes_tokens_are_those_of_the_messages_it_sent_each_counted_once():
     assert tokens(spend(diagram, "implement")) == (4, 26, 35405)
     # The standards reviewer's three messages, told apart by the call that started it.
     assert tokens(spend(diagram, "implement-3")) == (6, 45, 70337)
+
+
+def test_a_nodes_steps_and_duration_are_counted():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    # A session took the time its result reports; a sub-agent, the time its task's
+    # notification reports.
+    assert (spend(diagram, "implement")["steps"], spend(diagram, "implement")["duration_ms"]) == (3, 654307)
+    assert (spend(diagram, "implement-3")["steps"], spend(diagram, "implement-3")["duration_ms"]) == (4, 157341)
+    # A skill lasts from its start until the next skill takes over where it ran
+    # (21:44:17.518 to 21:49:07.149), or until the last event there.
+    assert spend(diagram, "implement-1")["duration_ms"] == 289631
+    assert spend(diagram, "implement-2")["duration_ms"] == 353674
+
+
+def test_a_node_of_a_log_without_times_has_no_duration():
+    diagram = parse_log(events(call("t1", "Skill", {"skill": "tdd"}), call("t2", "Bash", {"command": "ls"})))
+
+    assert spend(diagram, "implement-1")["duration_ms"] is None
+    assert spend(diagram, "implement-1")["steps"] == 1
+
+
+def test_a_session_carries_its_api_equivalent_cost_and_skills_and_sub_agents_none():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    costs = {node["id"]: node["spend"]["cost_usd"] for node in diagram["nodes"]}
+    assert costs["implement"] == pytest.approx(3.878229)
+    assert costs["review"] == pytest.approx(2.3002896)
+    assert costs["fix"] == pytest.approx(1.416779)
+    assert {cost for node, cost in costs.items() if node not in STAGE_NAMES} == {None}
+
+
+STAGE_NAMES = ("implement", "review", "fix")
+
+
+def test_a_session_with_turns_carries_the_cost_its_last_result_reports():
+    """A session's results each report the session's whole cost so far."""
+    diagram = parse_log(recorded("parallel-background"))
+
+    assert spend(diagram, "implement")["cost_usd"] == pytest.approx(0.3385629)
+
+
+def test_the_run_carries_the_sum_of_its_nodes_spend():
+    diagram = parse_log(recorded("real-run-whole"))
+
+    run = diagram["spend"]
+    assert run["cost_usd"] == pytest.approx(3.878229 + 2.3002896 + 1.416779)
+    assert run["duration_ms"] == 654307 + 217003 + 255950
+    assert tokens(run) == (
+        sum(node["spend"]["input_tokens"] for node in diagram["nodes"]),
+        sum(node["spend"]["output_tokens"] for node in diagram["nodes"]),
+        sum(node["spend"]["cache_read_tokens"] for node in diagram["nodes"]),
+    )
+    assert run["steps"] == sum(len(node["commands"]) for node in diagram["nodes"])
+
+
+def test_a_run_whose_sessions_reported_nothing_has_no_cost_and_no_tokens():
+    diagram = parse_log(recorded("implement-only"))
+
+    assert diagram["spend"]["cost_usd"] is None
+    assert tokens(diagram["spend"]) == (0, 0, 0)

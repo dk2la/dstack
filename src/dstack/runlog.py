@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, TypedDict
+from datetime import datetime
+from typing import Any, Literal, TypedDict, TypeVar
 
 from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
@@ -113,6 +114,7 @@ class _Stage:
         self.status: Status = "pending"
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
+        self.cost_usd: float | None = None  # the API-equivalent cost its last result reported
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
@@ -136,6 +138,18 @@ class _Tally:
         # counts once, with the usage it was last logged with.
         self.messages: dict[str, tuple[int, int, int]] = {}
         self.tokens = (0, 0, 0)  # the sum over its messages
+        # When it was first and last at work, in milliseconds, from the events' times.
+        self.start: float | None = None
+        self.end: float | None = None
+        self.reported_ms: int | None = None  # the duration Claude reported, if it did
+
+    def touch(self, at: float | None) -> None:
+        if at is not None:
+            self.start = at if self.start is None else min(self.start, at)
+            self.end = at if self.end is None else max(self.end, at)
+
+    def span_ms(self) -> int | None:
+        return None if self.start is None or self.end is None else round(self.end - self.start)
 
     def count(self, message_id: Any, usage: tuple[int, int, int]) -> None:
         before = (0, 0, 0)
@@ -193,11 +207,12 @@ class _Run:
         stage = self.stage
         if stage is None:
             return
+        self._touch(stage, event)
         if kind == "assistant":
             self._message(stage, event)
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
-                    self._call(stage, block, event.get("parent_tool_use_id"))
+                    self._call(stage, block, event.get("parent_tool_use_id"), _time(event))
         elif kind == "user":
             for block in _blocks(event):
                 if block.get("type") == "tool_result":
@@ -213,6 +228,10 @@ class _Run:
             duration = event.get("duration_ms")
             if isinstance(duration, int) and not isinstance(duration, bool):
                 stage.duration_ms = (stage.duration_ms or 0) + duration  # the turns' time
+            # Each result reports the session's whole cost so far.
+            cost = event.get("total_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                stage.cost_usd = float(cost)
             # A session answers once per turn; the pipeline reads the last answer given.
             answer = event.get("structured_output")
             if isinstance(answer, dict):
@@ -246,6 +265,21 @@ class _Run:
         if self.stage is not None:
             self._set(self.stage, "running")
 
+    def _touch(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """Note the event's time on the nodes at work where it happened: the session, the
+        sub-agent it came from, and the node whose command or message it is."""
+        at = _time(event)
+        if at is None:
+            return
+        stage.tallies[stage.root["id"]].touch(at)
+        if event.get("type") not in ("assistant", "user"):
+            return
+        context = event.get("parent_tool_use_id")
+        agent = stage.agents.get(context) if isinstance(context, str) else None
+        if agent is not None:
+            stage.tallies[agent["id"]].touch(at)
+        stage.tallies[self._caller(stage, context)["id"]].touch(at)
+
     def _message(self, stage: _Stage, event: dict[str, Any]) -> None:
         """Count an assistant message's tokens for the node that sent it: the one whose
         commands its calls would be."""
@@ -272,7 +306,7 @@ class _Run:
         context = parent if isinstance(parent, str) else None
         return stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
 
-    def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:
+    def _call(self, stage: _Stage, block: dict[str, Any], parent: Any, at: float | None) -> None:
         """A tool call. A skill or a sub-agent becomes a node; any other call is a
         command of the node that made it."""
         name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
@@ -299,6 +333,7 @@ class _Run:
             self._group(stage, caller, node)
         stage.nodes.append(node)
         stage.tallies[node["id"]] = _Tally()
+        stage.tallies[node["id"]].touch(at)
         self.edges.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
@@ -336,6 +371,10 @@ class _Run:
         elif subtype == "task_notification":
             stage.background.add(call_id)  # its call's answer, if any is still to come, says less
             node["status"] = "done" if event.get("status") == "completed" else "failed"
+            usage = event.get("usage")
+            reported = usage.get("duration_ms") if isinstance(usage, dict) else None
+            if isinstance(reported, int) and not isinstance(reported, bool) and reported >= 0:
+                stage.tallies[node["id"]].reported_ms = reported
 
     def _set(self, stage: _Stage, status: Status) -> None:
         stage.status = stage.root["status"] = status
@@ -376,6 +415,8 @@ class _Run:
             )
         return {
             "outcome": self._outcome(live, [stage["status"] for stage in stages]),
+            # What the whole run consumed: the sum of its nodes' Spend.
+            "spend": _total(nodes),
             "stages": stages,
             # The node at work in the stage still running, and what it is doing now.
             "active": active,
@@ -384,12 +425,18 @@ class _Run:
         }
 
     def _spend(self, stage: _Stage, node: Node) -> Spend:
-        input_tokens, output_tokens, cache_read = stage.tallies[node["id"]].tokens
+        tally = stage.tallies[node["id"]]
+        input_tokens, output_tokens, cache_read = tally.tokens
+        duration = tally.reported_ms
+        if node is stage.root and stage.status != "running":
+            duration = stage.duration_ms  # the time of the session's turns
         return {
-            **_no_spend(),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read,
+            "duration_ms": tally.span_ms() if duration is None else duration,
+            "steps": len(node["commands"]),
+            "cost_usd": stage.cost_usd if node is stage.root else None,
         }
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
@@ -448,6 +495,42 @@ def _command(tool: str, arguments: dict[str, Any]) -> str:
         if summary:
             return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
     return tool
+
+
+def _total(nodes: list[Node]) -> Spend:
+    """What the run consumed: its nodes' tokens, steps and costs added up, and its
+    sessions' durations, since the work inside a session falls within its time. A
+    duration or cost that no node has stays None."""
+    total = _no_spend()
+    for node in nodes:
+        spent = node["spend"]
+        total["input_tokens"] += spent["input_tokens"]
+        total["output_tokens"] += spent["output_tokens"]
+        total["cache_read_tokens"] += spent["cache_read_tokens"]
+        total["steps"] += spent["steps"]
+        total["cost_usd"] = _add(total["cost_usd"], spent["cost_usd"])
+        if node["kind"] == "session":
+            total["duration_ms"] = _add(total["duration_ms"], spent["duration_ms"])
+    return total
+
+
+_Number = TypeVar("_Number", int, float)
+
+
+def _add(total: _Number | None, more: _Number | None) -> _Number | None:
+    return total if more is None else more if total is None else total + more
+
+
+def _time(event: dict[str, Any]) -> float | None:
+    """When an event was logged, in milliseconds since the epoch, if it says."""
+    for key in ("timestamp", "written_at"):
+        stamp = event.get(key)
+        if isinstance(stamp, str):
+            try:
+                return datetime.fromisoformat(stamp).timestamp() * 1000
+            except (ValueError, OverflowError, OSError):
+                continue
+    return None
 
 
 def _tokens(usage: dict[str, Any], key: str) -> int:
