@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from dstack.board import Board
+from dstack.usage import UNKNOWN
 from dstack.config import Config
 from dstack.ui import UiServer
 from dstack.workspace import branch_name
@@ -29,7 +30,7 @@ class Page:
         self.github = FakeGitHub()
         self.runs = folder / "runs"
         self.runs.mkdir()
-        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, self.runs)
+        self.board = Board(Config(repos=[DEMO, OTHER]), self.github, lambda: UNKNOWN, self.runs)
         self.server = UiServer(self.board, port=0, runs_dir=self.runs)
         self.server.start()
 
@@ -129,7 +130,7 @@ def test_a_run_carries_its_spend_and_its_main_sessions_context_fill(page: Page):
     run = page.run(page.log(DEMO, 17, "20261212-224353", "real-run-whole"))
 
     assert run["spend"]["cost_usd"] == pytest.approx(3.878229 + 2.3002896 + 1.416779)
-    assert run["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert run["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
     sessions = [node for node in run["nodes"] if node["kind"] == "session"]
     assert [node["spend"]["duration_ms"] for node in sessions] == [654307, 217003, 255950]
 

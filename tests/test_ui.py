@@ -9,6 +9,7 @@ import pytest
 
 from dstack.board import Board
 from dstack.config import Config
+from dstack.usage import UNKNOWN
 from dstack.ui import PortUnavailable, UiServer
 
 from .fakes import FakeGitHub
@@ -17,7 +18,7 @@ DEMO, OTHER = "dk2la/demo", "dk2la/other"
 
 
 def board(*repos: str) -> Board:
-    return Board(Config(repos=list(repos)), FakeGitHub())
+    return Board(Config(repos=list(repos)), FakeGitHub(), lambda: UNKNOWN)
 
 
 @pytest.fixture

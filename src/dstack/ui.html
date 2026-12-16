@@ -357,7 +357,7 @@
     border-bottom: 1px solid var(--border);
   }
   #node-panel-title { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-  #node-panel-title .count { display: block; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
+  #node-panel-title .count, #node-panel-title .spend { display: block; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
   #node-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 0; }
   #node-panel-body > p { margin: 0; padding: 4px 16px; }
   /* The steps: tool calls that expand to their output, and what the agent said. */
@@ -692,7 +692,7 @@
       if (context) {
         progress.appendChild(element("span", "ctx", "ctx " + percent(context.fill))).title =
           "Context fill of the main session: " + context.tokens.toLocaleString() +
-          " of " + context.window.toLocaleString() + " tokens";
+          " of " + context.context_window.toLocaleString() + " tokens";
       }
     }
     // A pull request's card already links to it; an issue's card adds the link.
@@ -1026,6 +1026,12 @@
     return spend.input_tokens + spend.output_tokens + spend.cache_read_tokens;
   }
 
+  // A Spend's tokens by kind, as shown on screen: "in 12k · out 3k · cache read 1.2M".
+  function tokenSplit(spend) {
+    return "in " + tokenCount(spend.input_tokens) + " · out " + tokenCount(spend.output_tokens) +
+      " · cache read " + tokenCount(spend.cache_read_tokens);
+  }
+
   function tokenCount(tokens) {
     if (tokens < 1000) return String(tokens);
     if (tokens < 999500) return Math.round(tokens / 1000) + "k";
@@ -1052,6 +1058,8 @@
     return "$" + cost.toFixed(2);
   }
   var API_EQUIVALENT = "API equivalent: what these tokens would cost on the Claude API, not money paid under a subscription";
+  // The same, short enough to stay on screen beside the figure.
+  var API_EQUIVALENT_SHOWN = "API equivalent (not paid under a subscription)";
 
   // The icon of a node's kind, drawn in a 12px square at (x, y).
   function kindIcon(kind, x, y) {
@@ -1485,6 +1493,14 @@
     expanded[node.id] = expanded[node.id] || {};
     nodePanelTitle.replaceChildren(caption(node, false), element("span", "count",
       !shown ? "no steps" : shown === 1 ? "1 step" : shown + " steps"));
+    // The node's Spend, split by kind of token, and a session's cost as the API equivalent.
+    if (node.spend && spendTokens(node.spend) > 0) {
+      nodePanelTitle.appendChild(element("span", "spend", tokenSplit(node.spend)));
+    }
+    if (node.spend && typeof node.spend.cost_usd === "number") {
+      nodePanelTitle.appendChild(element("span", "spend", apiCost(node.spend.cost_usd) + " " + API_EQUIVALENT_SHOWN))
+        .title = API_EQUIVALENT;
+    }
     if (!shown) {
       nodePanelBody.replaceChildren(node.kind === "stage" ? stageNote(node)
         : element("p", "muted", "No steps were recorded for this node."));
@@ -1625,18 +1641,18 @@
     if (spend) {
       var used = spendTokens(spend);
       runMeta.appendChild(element("span", "", spend.steps + (spend.steps === 1 ? " step" : " steps") +
-        (used > 0 ? " · " + tokenCount(used) + " tok" : "")))
+        (used > 0 ? " · " + tokenSplit(spend) + " tok" : "")))
         .title = "Spend: " + spend.input_tokens.toLocaleString() + " input, " +
           spend.output_tokens.toLocaleString() + " output and " +
           spend.cache_read_tokens.toLocaleString() + " cache-read tokens";
       if (typeof spend.cost_usd === "number") {
-        runMeta.appendChild(element("span", "", apiCost(spend.cost_usd) + " API equivalent")).title = API_EQUIVALENT;
+        runMeta.appendChild(element("span", "", apiCost(spend.cost_usd) + " " + API_EQUIVALENT_SHOWN)).title = API_EQUIVALENT;
       }
     }
     if (run.context) {
       runMeta.appendChild(element("span", "", "ctx " + percent(run.context.fill)))
         .title = "Context fill of the main session: " + run.context.tokens.toLocaleString() +
-          " of " + run.context.window.toLocaleString() + " tokens";
+          " of " + run.context.context_window.toLocaleString() + " tokens";
     }
   }
 
@@ -1900,15 +1916,27 @@
       head.appendChild(element("span", "window-name", limit.name));
       head.appendChild(element("span", "mono " + limit.level, bar(limit.utilization) + " " + shownPercent(limit.utilization)));
       var about = row.appendChild(element("div", "muted"));
-      about.appendChild(element("span", "mono " + limit.level, limit.status));
+      // A status only when Claude reported one: `/usage` gives none, and none is made up.
+      if (limit.status) {
+        about.appendChild(element("span", "mono " + limit.level, limit.status));
+        about.title = "Status as Claude reported it in a run log";
+      }
       if (limit.resets_at) {
-        about.appendChild(document.createTextNode(" · resets "));
+        if (limit.status) about.appendChild(document.createTextNode(" · "));
+        about.appendChild(document.createTextNode("resets "));
         about.appendChild(element("span", "mono", resetText(limit.resets_at) + " "));
         about.appendChild(countdown(limit.resets_at)).className += " mono";
       }
     });
     limitsPopover.appendChild(element("h3", "", "Overage"));
     limitsPopover.appendChild(element("div", "mono", overageText(limits.overage)));
+    // Only a run log reports overage, so it can be older than the windows above.
+    if (limits.overage) {
+      var overageAt = limits.overage.read_at;
+      limitsPopover.appendChild(element("p", "muted",
+        "From the latest rate_limit_event in a run log, " +
+        (overageAt ? "logged " + clockTime(overageAt) + age(overageAt) : "at an unknown time") + "."));
+    }
 
     limitsPopover.appendChild(element("h3", "", "Working now"));
     var working = ((board && board.columns) || {}).working || [];

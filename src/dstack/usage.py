@@ -5,6 +5,9 @@
 fails, or none of its lines can be read, the latest `rate_limit_event` in the run
 logs stands in, marked with when it was written. With neither, the limits are unknown.
 
+`/usage` reports no status and no overage: a window's status is kept only when a log's
+event reported it, and overage always comes from the latest event, with its own time.
+
 Nothing here acts on the limits: they are only shown.
 """
 
@@ -16,16 +19,22 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from dstack.runlog import stamp_time
+
 Source = Literal["/usage", "log", "unknown"]
+# What Claude reports of a Limit window, or of overage, in a `rate_limit_event`.
+ReportedStatus = Literal["allowed", "allowed_warning", "rejected"]
+_REPORTED: tuple[ReportedStatus, ...] = ("allowed", "allowed_warning", "rejected")
 # How a Limit window is shown: normal, warning (`allowed_warning` or 90% and up) or
 # exhausted (`rejected` or 100%).
 Level = Literal["normal", "warning", "exhausted"]
 _LEVELS: tuple[Level, ...] = ("normal", "warning", "exhausted")
+WARNING_PERCENT = 90
 
 USAGE_TIMEOUT_SECONDS = 30
 
@@ -53,24 +62,31 @@ class LimitWindow:
     name: str  # as the status line shows it: "5h", "week", "week Fable"
     utilization: float  # percent used
     resets_at: float | None  # seconds since the epoch, when it could be read
-    status: str  # "allowed", "allowed_warning" or "rejected"
+    # The status Claude reported, when it reported one: a log's event does, `/usage` does not.
+    status: ReportedStatus | None
 
     @property
     def level(self) -> Level:
+        """From the reported status, or the percentage when that says worse."""
         if self.status == "rejected" or self.utilization >= 100:
             return "exhausted"
-        if self.status == "allowed_warning" or self.utilization >= 90:
+        if self.status == "allowed_warning" or self.utilization >= WARNING_PERCENT:
             return "warning"
         return "normal"
 
 
 @dataclass(frozen=True)
 class Overage:
-    """Whether usage may go past an exhausted window, and why not."""
+    """Whether usage may go past an exhausted window, and why not.
 
-    status: str  # "allowed", "allowed_warning" or "rejected", as Claude reports it
+    Only a run log's `rate_limit_event` reports it, so it is as of when that event was
+    logged, which can be older than the windows it is shown with.
+    """
+
+    status: ReportedStatus
     disabled_reason: str | None = None  # e.g. "out_of_credits"
     in_use: bool = False
+    read_at: float | None = None  # when the event that reported it was logged
 
 
 @dataclass(frozen=True)
@@ -79,7 +95,7 @@ class Limits:
 
     windows: tuple[LimitWindow, ...] = ()
     overage: Overage | None = None
-    read_at: float | None = None  # when the data is from: now for `/usage`, the event's time for a log
+    read_at: float | None = None  # when the windows are from: now for `/usage`, the event's time for a log
     source: Source = "unknown"
 
     @property
@@ -91,8 +107,42 @@ class Limits:
         """The worst of the windows' levels: what the indicator's colour says."""
         return _LEVELS[max((_LEVELS.index(window.level) for window in self.windows), default=0)]
 
+    def as_json(self) -> dict[str, Any]:
+        """The limits as the page shows them, in the header indicator and its popover.
+        Times are UTC ISO stamps."""
+        overage = self.overage
+        return {
+            "source": self.source,
+            "read_at": _stamp(self.read_at),
+            "level": self.level,
+            "windows": [
+                {
+                    "name": window.name,
+                    "utilization": window.utilization,
+                    "resets_at": _stamp(window.resets_at),
+                    "status": window.status,  # None unless Claude reported one
+                    "level": window.level,
+                }
+                for window in self.windows
+            ],
+            # Only a run log reports overage, so it says when it was logged.
+            "overage": None if overage is None else {
+                "status": overage.status,
+                "disabled_reason": overage.disabled_reason,
+                "in_use": overage.in_use,
+                "source": "log",
+                "read_at": _stamp(overage.read_at),
+            },
+        }  # fmt: skip
+
 
 UNKNOWN = Limits()
+
+
+def _stamp(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def run_usage(command: Sequence[str] = ("claude",)) -> str:
@@ -149,7 +199,7 @@ def parse_usage(text: str, now: float) -> tuple[LimitWindow, ...]:
                 name=_label(match["name"]),
                 utilization=used,
                 resets_at=_reset_time(resets, now) if resets else None,
-                status=_status(used),
+                status=None,
             )
         )
     return tuple(windows)
@@ -167,10 +217,8 @@ def _label(name: str) -> str:
     return base if scope.lower() == "all models" else f"{base} {scope}".strip()
 
 
-def _status(used: float) -> str:
-    if used >= 100:
-        return "rejected"
-    return "allowed_warning" if used >= 90 else "allowed"
+def _reported(status: Any) -> ReportedStatus | None:
+    return next((known for known in _REPORTED if known == status), None)
 
 
 def _reset_time(found: re.Match[str], now: float) -> float | None:
@@ -264,7 +312,7 @@ def _from_event(raw: bytes, modified: float) -> Limits | None:
                 name=_LOG_WINDOWS.get(str(key), str(key).replace("_", " ")),
                 utilization=float(utilization) * 100,
                 resets_at=float(resets) if isinstance(resets, int | float) else None,
-                status=str(window.get("status") or _status(float(utilization) * 100)),
+                status=_reported(window.get("status")),
             )
         )
     if not windows:
@@ -272,25 +320,18 @@ def _from_event(raw: bytes, modified: float) -> Limits | None:
     # The status line's order: the 5-hour window, then the week, then the rest.
     order = list(_LOG_WINDOWS.values())
     windows.sort(key=lambda w: order.index(w.name) if w.name in order else len(order))
+    logged = stamp_time(event.get("written_at"))
+    written = logged.timestamp() if logged is not None else modified
     overage = None
-    if isinstance(info.get("overageStatus"), str):
+    if (overage_status := _reported(info.get("overageStatus"))) is not None:
         reason = info.get("overageDisabledReason")
         overage = Overage(
-            info["overageStatus"],
+            overage_status,
             reason if isinstance(reason, str) else None,
             info.get("isUsingOverage") is True,
+            written,
         )
-    return Limits(tuple(windows), overage, _written_at(event) or modified, "log")
-
-
-def _written_at(event: dict[str, Any]) -> float | None:
-    stamp = event.get("written_at")
-    if not isinstance(stamp, str):
-        return None
-    try:
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    return Limits(tuple(windows), overage, written, "log")
 
 
 def status_line(limits: Limits, now: float, zone: tzinfo | None = None) -> str:

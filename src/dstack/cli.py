@@ -249,12 +249,12 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
     # Only the page needs the board: without --ui nothing refreshes it and GitHub is not asked.
     # The board shows the Limit windows the watcher read on the pass that refreshes it.
     board = (
-        Board(config, github, runs_dir, limits=lambda: watcher.limits) if ui_port is not None else None
+        Board(config, github, lambda: watcher.limits, runs_dir) if ui_port is not None else None
     )
     watcher = Watcher(
         config, github, workspace, agent, pipeline.run, notifier,
         on_pass_end=board.refresh if board else None, pause_file=home / PAUSE_FILE,
-        usage=UsageReader(runs_dir).read,
+        read_limits=UsageReader(runs_dir).read,
     )  # fmt: skip
 
     def interrupt(*_: object) -> None:

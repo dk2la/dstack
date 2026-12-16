@@ -37,8 +37,8 @@ class Page:
         # The Limit windows the watcher last read; the board shows whatever they are.
         self.limits = Limits()
         self.board = Board(
-            Config(repos=[DEMO, OTHER]), self.github, self.runs, now=lambda: self.time,
-            limits=lambda: self.limits,
+            Config(repos=[DEMO, OTHER]), self.github, lambda: self.limits, self.runs,
+            now=lambda: self.time,
         )  # fmt: skip
         self.server = UiServer(self.board, port=0)
         self.server.start()
@@ -623,13 +623,13 @@ def test_a_watcher_pass_puts_the_limits_it_read_on_the_board(page: Page, tmp_pat
     def fake_claude() -> str:  # the `/usage` answer, without running Claude
         return USAGE_TEXT
 
-    usage = UsageReader(page.runs, usage=fake_claude, clock=lambda: NOW)
+    reader = UsageReader(page.runs, usage=fake_claude, clock=lambda: NOW)
     config = Config(repos=[DEMO, OTHER])
-    board = Board(config, page.github, page.runs, limits=lambda: watcher.limits)
+    board = Board(config, page.github, lambda: watcher.limits, page.runs)
     watcher = Watcher(
         config, page.github, FakeWorkspace(tmp_path), FakeAgent(),
         lambda repo, task: Outcome(repo, task.issue, "done", "ok", tmp_path / "log"),
-        FakeNotifier(), on_pass_end=board.refresh, usage=usage.read,
+        FakeNotifier(), on_pass_end=board.refresh, read_limits=reader.read,
     )  # fmt: skip
 
     watcher.poll()
@@ -639,9 +639,9 @@ def test_a_watcher_pass_puts_the_limits_it_read_on_the_board(page: Page, tmp_pat
     assert limits["read_at"] == "2026-12-15T23:50:00Z"
     assert limits["windows"] == [
         {"name": "5h", "utilization": 33.0, "resets_at": "2026-12-16T03:20:00Z",
-         "status": "allowed", "level": "normal"},
+         "status": None, "level": "normal"},
         {"name": "week", "utilization": 92.0, "resets_at": "2026-12-21T01:00:00Z",
-         "status": "allowed_warning", "level": "warning"},
+         "status": None, "level": "warning"},
     ]  # fmt: skip
     assert limits["level"] == "warning"
     assert limits["overage"] is None
@@ -657,7 +657,7 @@ def test_before_any_reading_the_limits_are_unknown(page: Page):
 def test_limits_from_a_log_say_when_they_are_from_and_carry_the_overage(page: Page):
     page.limits = Limits(
         (LimitWindow("5h", 100.0, None, "allowed"), LimitWindow("week", 40.0, None, "rejected")),
-        Overage("rejected", "out_of_credits", False),
+        Overage("rejected", "out_of_credits", False, datetime(2026, 12, 12, 9, 0, tzinfo=UTC).timestamp()),
         datetime(2026, 12, 15, 21, 5, tzinfo=UTC).timestamp(),
         "log",
     )
@@ -667,7 +667,11 @@ def test_limits_from_a_log_say_when_they_are_from_and_carry_the_overage(page: Pa
     assert (limits["source"], limits["read_at"]) == ("log", "2026-12-15T21:05:00Z")
     assert [window["level"] for window in limits["windows"]] == ["exhausted", "exhausted"]
     assert limits["level"] == "exhausted"
-    assert limits["overage"] == {"status": "rejected", "disabled_reason": "out_of_credits", "in_use": False}
+    # Overage has its own time: only a run log reports it, and maybe long before the windows.
+    assert limits["overage"] == {
+        "status": "rejected", "disabled_reason": "out_of_credits", "in_use": False,
+        "source": "log", "read_at": "2026-12-12T09:00:00Z",
+    }  # fmt: skip
 
 
 def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
@@ -677,7 +681,7 @@ def test_a_working_card_carries_its_main_sessions_context_fill(page: Page):
     [card] = page.column("working")
 
     # The fix session's last message, over the window its result reports.
-    assert card["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert card["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
@@ -689,7 +693,7 @@ def test_a_working_cards_context_fill_follows_its_log_as_it_grows(page: Page):
     [late] = page.column("working")
 
     assert early["context"] != late["context"]
-    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert late["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_cards_stage_and_context_fill_follow_its_log_between_refreshes(page: Page):
@@ -704,7 +708,7 @@ def test_a_working_cards_stage_and_context_fill_follow_its_log_between_refreshes
 
     assert (early["stage"], early["context"]) == ("implement", None)
     assert late["stage"] == "fix"
-    assert late["context"] == {"tokens": 58067, "window": 1_000_000, "fill": 0.058067}
+    assert late["context"] == {"tokens": 58067, "context_window": 1_000_000, "fill": 0.058067}
 
 
 def test_a_working_card_without_a_run_has_no_context_fill(page: Page):

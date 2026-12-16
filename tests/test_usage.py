@@ -87,10 +87,11 @@ def test_reads_every_window_of_the_usage_answer_including_the_per_model_one(tmp_
 
     assert limits.source == "/usage"
     assert limits.read_at == NOW
+    # `/usage` reports no status: none is made up from the percentage.
     assert [(w.name, w.utilization, w.status) for w in limits.windows] == [
-        ("5h", 33, "allowed"),
-        ("week", 14, "allowed"),
-        ("week Fable", 17, "allowed"),
+        ("5h", 33, None),
+        ("week", 14, None),
+        ("week Fable", 17, None),
     ]
     assert limits.windows[0].resets_at == datetime(2026, 12, 16, 3, 20, tzinfo=PARIS).timestamp()
     assert limits.windows[2].resets_at == datetime(2026, 12, 21, 1, 0, tzinfo=PARIS).timestamp()
@@ -117,13 +118,13 @@ def next_local(hour: int, month: int | None = None, day: int | None = None) -> f
 @pytest.mark.parametrize(
     ("line", "window"),
     [
-        ("Current session: 100% used · resets 3pm", LimitWindow("5h", 100, next_local(15), "rejected")),
-        ("  Current week (Opus):  92.5% used", LimitWindow("week Opus", 92.5, None, "allowed_warning")),
-        ("Current week: 5% used · resets Jan 2 (Nowhere/Land)", LimitWindow("week", 5, next_local(0, 1, 2), "allowed")),
-        ("Current week: 5% used · resets Feb 30 at 1am (Europe/Paris)", LimitWindow("week", 5, None, "allowed")),
-        ("Current week: 5% used · resets soon", LimitWindow("week", 5, None, "allowed")),
-        ("Current week: 5% used · resets 25:00", LimitWindow("week", 5, None, "allowed")),
-        ("Current week: 5% used · resets 13pm", LimitWindow("week", 5, None, "allowed")),
+        ("Current session: 100% used · resets 3pm", LimitWindow("5h", 100, next_local(15), None)),
+        ("  Current week (Opus):  92.5% used", LimitWindow("week Opus", 92.5, None, None)),
+        ("Current week: 5% used · resets Jan 2 (Nowhere/Land)", LimitWindow("week", 5, next_local(0, 1, 2), None)),
+        ("Current week: 5% used · resets Feb 30 at 1am (Europe/Paris)", LimitWindow("week", 5, None, None)),
+        ("Current week: 5% used · resets soon", LimitWindow("week", 5, None, None)),
+        ("Current week: 5% used · resets 25:00", LimitWindow("week", 5, None, None)),
+        ("Current week: 5% used · resets 13pm", LimitWindow("week", 5, None, None)),
     ],
 )
 def test_odd_window_lines_are_read_as_far_as_they_go(line: str, window: LimitWindow):
@@ -175,7 +176,10 @@ def test_the_fallback_is_the_latest_rate_limit_event_across_the_run_logs(tmp_pat
             LimitWindow("5h", 16, 1797387600, "allowed_warning"),
             LimitWindow("week", 12, 1797811200, "allowed"),
         ),
-        overage=Overage("rejected", "out_of_credits", in_use=False),
+        overage=Overage(
+            "rejected", "out_of_credits", in_use=False,
+            read_at=datetime(2026, 12, 15, 22, 48, 33, tzinfo=ZoneInfo("UTC")).timestamp(),
+        ),
         read_at=datetime(2026, 12, 15, 22, 48, 33, tzinfo=ZoneInfo("UTC")).timestamp(),
         source="log",
     )
@@ -212,14 +216,42 @@ def test_usage_text_without_window_lines_falls_back_to_the_logs(tmp_path: Path):
     assert limits.source == "log"
 
 
-def test_a_usage_reading_takes_the_overage_status_from_the_logs(tmp_path: Path):
+def test_a_usage_reading_takes_the_overage_from_the_logs_with_the_time_it_was_logged(tmp_path: Path):
+    """`/usage` says nothing of overage: the latest log's is shown, as of when it was logged."""
     runs = tmp_path / "runs"
-    write_log(runs, "issue-7-20261215-224800.log", rate_limit_event(0.16))
+    days_ago = NOW - 3 * 86400
+    write_log(runs, "issue-7-20261215-224800.log", rate_limit_event(0.16), modified=days_ago)
 
     limits = reader(runs, answering(tmp_path, USAGE_TEXT)).read()
 
-    assert limits.source == "/usage"
-    assert limits.overage == Overage("rejected", "out_of_credits")
+    assert (limits.source, limits.read_at) == ("/usage", NOW)
+    assert limits.overage == Overage("rejected", "out_of_credits", read_at=days_ago)
+
+
+def test_a_logged_window_without_a_status_has_none_made_up(tmp_path: Path):
+    runs = tmp_path / "runs"
+    event = rate_limit_event(0.95)
+    del event["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"]
+    write_log(runs, "issue-7-20261215-224800.log", event)
+
+    window = reader(runs, failing(tmp_path)).read().windows[0]
+
+    assert (window.status, window.level) == (None, "warning")
+
+
+@pytest.mark.parametrize(
+    ("utilization", "status", "level"),
+    [
+        (33, None, "normal"),
+        (90, None, "warning"),
+        (100, None, "exhausted"),
+        (10, "allowed_warning", "warning"),
+        (10, "rejected", "exhausted"),
+        (95, "allowed", "warning"),
+    ],
+)
+def test_a_windows_level_comes_from_its_reported_status_or_its_percentage(utilization, status, level):
+    assert LimitWindow("5h", utilization, None, status).level == level
 
 
 def test_with_neither_source_the_limits_are_unknown(tmp_path: Path):

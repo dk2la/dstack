@@ -22,6 +22,7 @@ from dstack.github import (
     PullRequest,
     closed_issues,
 )
+from dstack.runlog import ContextFill
 from dstack.runs import Runs, current_stage
 from dstack.spec_progress import SpecProgress
 from dstack.tasks import Task, queued_tasks
@@ -41,9 +42,17 @@ class Group(IntEnum):
 
 
 Card = dict[str, Any]
-# A run's id, the stage it has got to, when it started, and its main session's Context fill.
-_Run = tuple[str, str | None, str, dict[str, Any] | None]
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
+
+
+@dataclass(frozen=True)
+class _Run:
+    """A card's run, as far as the card shows it."""
+
+    id: str
+    stage: str | None  # the stage it has got to
+    started_at: str
+    context: ContextFill | None  # its main session's Context fill, read for a live run only
 
 
 @dataclass(frozen=True)
@@ -71,11 +80,12 @@ class Board:
         self,
         config: Config,
         github: GitHubReader,
+        limits: Callable[[], Limits],
         runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
-        limits: Callable[[], Limits] = lambda: UNKNOWN,
     ) -> None:
-        """`limits` gives the Claude account's Limit windows as the watcher last read them."""
+        """`limits` gives the Claude account's Limit windows as the watcher last read them;
+        reading them never fails."""
         self._config = config
         self._github = github
         # Where the run logs are; without it no card has a run.
@@ -120,10 +130,7 @@ class Board:
         once the snapshot is in place, for the watcher's hook to report.
         """
         bug: Exception | None = None
-        try:
-            self._limits = self._read_limits()
-        except Exception:  # noqa: BLE001 - the limits are only shown
-            self._limits = UNKNOWN
+        self._limits = self._read_limits()
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
@@ -172,8 +179,7 @@ class Board:
             run = self._runs.read(run_id, live=live) if self._runs and run_id else None
             if run is None:
                 return None
-            return (run["id"], current_stage(run), run["started_at"],
-                    run["context"] if live else None)  # fmt: skip
+            return _Run(run["id"], current_stage(run), run["started_at"], run["context"] if live else None)
 
         def spec_of(task: Task) -> _Spec | None:
             """A spec's ticket count, and how many its latest run has merged so far."""
@@ -250,39 +256,8 @@ class Board:
             ],
             "refreshed_at": self._refreshed_at,
             "columns": columns,
-            "limits": _limits(self._limits),
+            "limits": self._limits.as_json(),
         }
-
-
-def _stamp(seconds: float | None) -> str | None:
-    if seconds is None:
-        return None
-    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _limits(limits: Limits) -> dict[str, Any]:
-    """The Limit windows as the page shows them: in the header indicator and its popover."""
-    overage = limits.overage
-    return {
-        "source": limits.source,  # "/usage", "log" or "unknown"
-        "read_at": _stamp(limits.read_at),
-        "level": limits.level,  # the worst window's: "normal", "warning" or "exhausted"
-        "windows": [
-            {
-                "name": window.name,
-                "utilization": window.utilization,
-                "resets_at": _stamp(window.resets_at),
-                "status": window.status,
-                "level": window.level,
-            }
-            for window in limits.windows
-        ],
-        "overage": None if overage is None else {
-            "status": overage.status,
-            "disabled_reason": overage.disabled_reason,
-            "in_use": overage.in_use,
-        },
-    }  # fmt: skip
 
 
 def _card(
@@ -329,7 +304,6 @@ def _face(
     spec: _Spec | None = None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
-    run_id, stage, started_at, context = run or (None, None, None, None)
     return {
         "repo": repo,
         "kind": kind,
@@ -341,12 +315,12 @@ def _face(
         "note": note,
         "created_at": of.created_at,
         # The card's run, when it has one. The page works out the elapsed time itself.
-        "run_id": run_id,
-        "stage": stage,
-        "started_at": started_at,
+        "run_id": run.id if run else None,
+        "stage": run.stage if run else None,
+        "started_at": run.started_at if run else None,
         # A working card's run: how full its main session's context is, as the run read
-        # gives it ({tokens, window, fill}), or None. Read again on every refresh.
-        "context": context,
+        # gives it ({tokens, context_window, fill}), or None. Read again on every refresh.
+        "context": run.context if run else None,
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.
         "tickets": spec.tickets if spec else None,
