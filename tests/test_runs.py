@@ -69,8 +69,25 @@ def page(tmp_path: Path) -> Iterator[Page]:
     page.server.close()
 
 
+SESSIONS = ("implement", "review", "fix")
+
+
 def statuses(run: dict[str, Any]) -> dict[str, str]:
-    return {stage["name"]: stage["status"] for stage in run["stages"]}
+    """The statuses of the run's sessions."""
+    return {stage["name"]: stage["status"] for stage in run["stages"] if stage["name"] in SESSIONS}
+
+
+def after(run: dict[str, Any]) -> dict[str, str]:
+    """The statuses of what follows the sessions."""
+    return {stage["name"]: stage["status"] for stage in run["stages"] if stage["name"] not in SESSIONS}
+
+
+def tool_lines(node: dict[str, Any]) -> list[str]:
+    return [
+        f"{step['tool']}: {step['target']}" if step["target"] else step["tool"]
+        for step in node["steps"]
+        if step["kind"] == "tool"
+    ]
 
 
 def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
@@ -91,7 +108,7 @@ def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
 def test_a_run_lists_the_commands_of_each_node_in_order(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "implement-review-fix"))
 
-    assert {node["id"]: node["commands"] for node in run["nodes"]} == {
+    assert {node["id"]: tool_lines(node) for node in run["nodes"]} == {
         "implement": ["Bash: git status"],
         "implement-1": ["Read: /work/src/app.py"],
         "implement-2": ["StructuredOutput"],
@@ -107,7 +124,7 @@ def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "failed-agent"))
 
     agents = [node for node in run["nodes"] if node["kind"] == "agent"]
-    assert [node["commands"] for node in agents] == [[], []]
+    assert [tool_lines(node) for node in agents] == [[], []]
     assert [arrow["from"] for arrow in run["arrows"]] == ["implement", "implement"]
 
 
@@ -302,9 +319,10 @@ def test_a_log_that_grows_between_two_requests_returns_the_longer_diagram(page: 
     page.board.refresh()
     whole = page.log(DEMO, 8, "20261212-110000", "implement-review-fix")
     grown, at_once = page.run(run_id), page.run(whole)
-    assert [grown[key] for key in ("outcome", "stages", "nodes", "arrows")] == [
-        at_once[key] for key in ("outcome", "stages", "nodes", "arrows")
+    assert [grown[key] for key in ("outcome", "nodes", "arrows")] == [
+        at_once[key] for key in ("outcome", "nodes", "arrows")
     ]
+    assert grown["stages"][:3] == at_once["stages"][:3]  # issue 8 has no card: nothing after
 
 
 def test_a_line_half_written_when_the_run_was_asked_for_is_read_once_it_is_whole(page: Page):
@@ -320,8 +338,8 @@ def test_a_line_half_written_when_the_run_was_asked_for_is_read_once_it_is_whole
     after = page.run(run_id)
 
     assert page.run(run_id) == after  # asking again reads nothing twice
-    assert sum(len(node["commands"]) for node in after["nodes"]) == 1 + sum(
-        len(node["commands"]) for node in before["nodes"]
+    assert sum(len(tool_lines(node)) for node in after["nodes"]) == 1 + sum(
+        len(tool_lines(node)) for node in before["nodes"]
     )
 
 
@@ -343,7 +361,8 @@ def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
 
     active = next(node for node in run["nodes"] if node["id"] == run["active"]["node"])
     assert active["kind"] == "agent"
-    assert run["active"]["command"] == active["commands"][-1] == "Bash: ls"
+    assert run["active"]["command"] == tool_lines(active)[-1] == "Bash: ls"
+    assert active["steps"][run["active"]["step"]]["current"] is True
 
 
 def test_a_run_that_is_not_live_has_no_active_node(page: Page):
@@ -404,3 +423,107 @@ def test_a_log_that_was_replaced_by_a_longer_one_is_read_from_its_start(page: Pa
 
     whole = page.run(page.log(DEMO, 8, "20261212-100000", "implement-review-fix"))
     assert page.run(run_id)["nodes"] == whole["nodes"]
+
+
+# ---- The whole run: what follows the sessions, from what the watcher knows. ----
+
+
+def test_a_run_lists_every_stage_from_implement_to_the_release(page: Page):
+    run = page.run(page.log(DEMO, 7, "20261212-100000"))
+
+    assert [(stage["name"], stage["title"]) for stage in run["stages"]] == [
+        ("implement", "implement"),
+        ("review", "PR review"),
+        ("fix", "fix"),
+        ("push", "push + PR"),
+        ("ci", "CI"),
+        ("merge", "merge"),
+        ("release", "release PR"),
+    ]
+
+
+def test_what_nothing_is_known_of_is_pending_while_live_and_skipped_once_ended(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
+    page.board.refresh()
+
+    assert set(after(page.run(run_id)).values()) == {"pending"}
+    page.github.set_state(DEMO, 7, "agent-failed")
+    page.board.refresh()
+    assert set(after(page.run(run_id)).values()) == {"skipped"}
+
+
+def test_a_live_run_with_its_pull_request_open_and_its_sessions_ended_waits_for_ci(page: Page):
+    issue = make_issue(7, labels=("agent-in-progress",))
+    page.github.add(DEMO, issue)
+    pr = page.github.create_pr(DEMO, branch_name(7, issue.title), "develop", "Add CSV export", "")
+    run_id = page.log(DEMO, 7, "20261212-100000", "implement-review")
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert after(run) == {"push": "done", "ci": "running", "merge": "pending", "release": "pending"}
+    assert run["stages"][3]["url"] == pr.url
+
+
+def test_a_done_issue_was_merged_and_waits_in_the_release_that_lists_it(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-done",)))
+    release = page.github.create_pr(DEMO, "develop", "master", "Release", "- Closes #7: x")
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    page.board.refresh()
+
+    run = page.run(run_id)
+
+    assert after(run) == {"push": "done", "ci": "done", "merge": "done", "release": "done"}
+    assert run["stages"][-1]["url"] == release.url
+
+
+def test_a_done_issue_no_release_lists_skips_the_release(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-done",)))
+    run_id = page.log(DEMO, 7, "20261212-100000")
+    page.board.refresh()
+
+    assert after(page.run(run_id)) == {"push": "done", "ci": "done", "merge": "done", "release": "skipped"}
+
+
+def test_a_failed_run_that_left_its_pull_request_open_pushed_and_knows_nothing_more(page: Page):
+    issue = make_issue(7, labels=("agent-failed",))
+    page.github.add(DEMO, issue)
+    page.github.create_pr(DEMO, branch_name(7, issue.title), "develop", "Add CSV export", "")
+    run_id = page.log(DEMO, 7, "20261212-100000", "implement-review")
+    page.board.refresh()
+
+    assert after(page.run(run_id)) == {"push": "done", "ci": "skipped", "merge": "skipped", "release": "skipped"}
+
+
+def test_an_earlier_attempt_knows_nothing_of_the_issues_pull_request(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-done",)))
+    earlier = page.log(DEMO, 7, "20261211-090000", "failed-session")
+    page.log(DEMO, 7, "20261212-100000")
+    page.board.refresh()
+
+    assert set(after(page.run(earlier)).values()) == {"skipped"}
+
+
+def test_a_run_carries_its_spend_and_the_api_equivalent_cost(page: Page):
+    run = page.run(page.log(DEMO, 7, "20261212-100000", "spec-run"))
+
+    assert run["cost_usd"] == pytest.approx(2.72504155)
+    assert run["spend"]["steps"] == sum(node["spend"]["steps"] for node in run["nodes"])
+    assert run["spend"]["output_tokens"] > 0
+
+
+def test_a_working_card_carries_its_main_sessions_context_fill_as_the_log_grows(page: Page):
+    page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
+    run_id = page.log(DEMO, 7, "20261212-100000", "empty")
+    message = {
+        "type": "assistant", "session_id": "s",
+        "message": {"id": "m1", "content": [], "usage": {"input_tokens": 100_000}},
+    }  # fmt: skip
+    [card] = page.cards("working")
+    assert card["context"] is None
+
+    (page.runs / run_id).write_text(json.dumps(message) + "\n")
+
+    [card] = page.get("/api/board")["columns"]["working"]
+    assert card["context"] == {"tokens": 100_000, "window": 1_000_000, "percent": 10.0}

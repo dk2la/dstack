@@ -118,9 +118,18 @@ def arrows(diagram: dict[str, Any]) -> list[tuple[str, str]]:
     return [(arrow["from"], arrow["to"]) for arrow in diagram["arrows"]]
 
 
+def tool_lines(node: dict[str, Any]) -> list[str]:
+    """A node's tool calls, one line each: the tool and what it was pointed at."""
+    return [
+        f"{step['tool']}: {step['target']}" if step["target"] else step["tool"]
+        for step in node["steps"]
+        if step["kind"] == "tool"
+    ]
+
+
 def commands(diagram: dict[str, Any]) -> dict[str, list[str]]:
-    """The commands of every node that ran any."""
-    return {n["id"]: n["commands"] for n in diagram["nodes"] if n["commands"]}
+    """The tool calls of every node that made any."""
+    return {n["id"]: tool_lines(n) for n in diagram["nodes"] if tool_lines(n)}
 
 
 def root(stage: str, status: str) -> tuple[str, str, str, str]:
@@ -774,7 +783,7 @@ def test_a_recorded_log_gives_every_nodes_commands(
 def test_every_node_has_a_command_list_even_when_it_ran_nothing():
     diagram = parse_log(recorded("failed-agent"))
 
-    assert [node["commands"] for node in diagram["nodes"]] == [[], [], [], [], []]
+    assert [tool_lines(node) for node in diagram["nodes"]] == [[], [], [], [], []]
 
 
 def call(
@@ -947,7 +956,7 @@ def test_the_active_node_is_the_last_one_to_receive_a_command_in_the_running_sta
         live=True,
     )
 
-    assert diagram["active"] == {"node": "implement-1", "command": "Bash: uv run pytest"}
+    assert diagram["active"] == {"node": "implement-1", "step": 0, "command": "Bash: uv run pytest"}
 
 
 def test_a_running_stage_whose_nodes_ran_nothing_yet_has_no_active_node():
@@ -961,7 +970,7 @@ def test_the_active_node_moves_to_the_stage_that_is_running():
     command = {**call("t1", "Bash", {"command": "uv run pytest"}), "session_id": "fix-session"}
     data = recorded("implement-review") + events(command)
 
-    assert parse_log(data, live=True)["active"] == {"node": "fix", "command": "Bash: uv run pytest"}
+    assert parse_log(data, live=True)["active"] == {"node": "fix", "step": 0, "command": "Bash: uv run pytest"}
 
 
 @pytest.mark.parametrize("name", RECORDINGS)
@@ -1011,7 +1020,7 @@ def test_a_real_log_records_the_commands_run_inside_a_sub_agent():
     each naming the call that started the sub-agent, so a sub-agent has commands."""
     diagram = parse_log(recorded("real-run"))
 
-    ran = {node["id"]: len(node["commands"]) for node in diagram["nodes"] if node["kind"] == "agent"}
+    ran = {node["id"]: len(tool_lines(node)) for node in diagram["nodes"] if node["kind"] == "agent"}
     assert ran == {"implement-3": 4, "implement-4": 5, "review-1": 6, "review-2": 7}
     assert commands(diagram)["implement-4"][1] == "Bash: git diff HEAD~1...HEAD"
 
@@ -1022,3 +1031,190 @@ def test_a_real_run_refused_at_its_first_request_failed_without_any_work():
     assert diagram["outcome"] == "failed"
     assert stages(diagram) == {"implement": "failed", "review": "skipped", "fix": "skipped"}
     assert nodes(diagram) == [root("implement", "failed"), root("review", "skipped"), root("fix", "skipped")]
+
+
+# ---- Steps, Spend and Context fill. ----
+
+
+def said(
+    message_id: str,
+    *blocks: dict[str, object],
+    parent: str | None = None,
+    usage: dict[str, int] | None = None,
+    model: str = "claude-opus-5-5",
+    at: str | None = None,
+) -> dict[str, object]:
+    """An assistant event: one message's blocks, with its usage."""
+    event: dict[str, object] = {
+        "type": "assistant",
+        "session_id": "s",
+        "parent_tool_use_id": parent,
+        "message": {"id": message_id, "model": model, "content": list(blocks), "usage": usage or {}},
+    }
+    if at:
+        event["timestamp"] = at
+    return event
+
+
+def use(call_id: str, tool: str, arguments: dict[str, object]) -> dict[str, object]:
+    return {"type": "tool_use", "id": call_id, "name": tool, "input": arguments}
+
+
+def answer(call_id: str, content: object, *, error: bool = False, at: str | None = None) -> dict[str, object]:
+    event: dict[str, object] = {
+        "type": "user",
+        "session_id": "s",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": error}]},
+    }
+    if at:
+        event["timestamp"] = at
+    return event
+
+
+def text(words: str) -> dict[str, object]:
+    return {"type": "text", "text": words}
+
+
+def node(diagram: dict[str, Any], node_id: str) -> dict[str, Any]:
+    return next(n for n in diagram["nodes"] if n["id"] == node_id)
+
+
+def test_a_nodes_steps_are_its_calls_and_messages_in_order_without_thinking():
+    diagram = parse_log(
+        events(
+            said("m1", {"type": "thinking", "thinking": "hmm"}, text("Running the tests.")),
+            said("m2", use("t1", "Bash", {"command": "uv run pytest"}), at="2026-12-15T10:00:00Z"),
+            answer("t1", "3 passed", at="2026-12-15T10:00:02.5Z"),
+            said("m3", use("t2", "Read", {"file_path": "a.py"})),
+            answer("t2", [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}], error=True),
+        )
+    )
+
+    assert node(diagram, "implement")["steps"] == [
+        {"kind": "message", "text": "Running the tests.", "trimmed": False},
+        {"kind": "tool", "id": "t1", "tool": "Bash", "target": "uv run pytest", "status": "done",
+         "duration_ms": 2500, "output": "3 passed", "output_trimmed": False},
+        {"kind": "tool", "id": "t2", "tool": "Read", "target": "a.py", "status": "failed",
+         "duration_ms": None, "output": "line 1\nline 2", "output_trimmed": False},
+    ]
+
+
+def test_a_long_output_is_trimmed_and_says_so():
+    diagram = parse_log(events(said("m1", use("t1", "Bash", {"command": "cat big"})), answer("t1", "x" * 30_000)))
+
+    [step] = node(diagram, "implement")["steps"]
+    assert len(step["output"]) == 20_000
+    assert step["output_trimmed"] is True
+
+
+def test_messages_land_on_the_node_at_work_where_they_were_said():
+    diagram = parse_log(
+        events(
+            said("m1", use("t1", "Skill", {"skill": "tdd"})),
+            said("m2", text("in the skill")),
+            said("m3", use("t2", "Agent", {"description": "Explore"})),
+            said("m4", text("in the sub-agent"), parent="t2"),
+        )
+    )
+
+    assert [step["text"] for step in node(diagram, "implement-1")["steps"]] == ["in the skill"]
+    assert [step["text"] for step in node(diagram, "implement-2")["steps"]] == ["in the sub-agent"]
+
+
+def test_a_real_run_has_the_messages_of_its_agents():
+    diagram = parse_log(recorded("spec-run"))
+
+    messages = [step for n in diagram["nodes"] for step in n["steps"] if step["kind"] == "message"]
+    assert messages
+    assert all("thinking" not in step for step in messages)
+
+
+def test_a_nodes_spend_counts_each_message_once():
+    usage = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 7}
+    diagram = parse_log(
+        events(
+            # One message, logged once per content block, each time with its usage.
+            said("m1", text("a"), usage=usage, at="2026-12-15T10:00:00Z"),
+            said("m1", use("t1", "Bash", {"command": "ls"}), usage=usage, at="2026-12-15T10:00:01Z"),
+            answer("t1", "ok", at="2026-12-15T10:00:04Z"),
+            said("m2", use("t2", "Agent", {"description": "Explore"}), usage=usage),
+            said("m3", text("b"), parent="t2", usage={"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3}),
+        )
+    )
+
+    session, agent = node(diagram, "implement"), node(diagram, "implement-1")
+    assert session["spend"] == {"input_tokens": 20, "output_tokens": 10, "cache_read_tokens": 200,
+                                "duration_ms": 4000, "steps": 2}
+    assert agent["spend"] == {"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 3,
+                              "duration_ms": None, "steps": 1}
+    assert diagram["spend"]["input_tokens"] == 21
+    assert diagram["spend"]["steps"] == 3
+
+
+def test_a_session_carries_its_cost_and_the_run_their_sum():
+    def ended(session: str, cost: float) -> dict[str, object]:
+        return {**session_result(session, IMPLEMENTED), "total_cost_usd": cost, "duration_ms": 1000}
+
+    # A session of several turns reports its cost so far at each one: the last counts.
+    diagram = parse_log(events(ended("a", 0.5), ended("a", 1.25), ended("b", 0.75)))
+
+    assert [n["cost_usd"] for n in diagram["nodes"]] == [1.25, 0.75, None]
+    assert diagram["cost_usd"] == 2.0
+    assert diagram["spend"]["duration_ms"] == 3000
+
+
+def test_no_skill_or_sub_agent_has_a_cost():
+    diagram = parse_log(recorded("spec-run"))
+
+    assert {n["cost_usd"] for n in diagram["nodes"] if n["kind"] != "session"} == {None}
+    assert node(diagram, "implement")["cost_usd"] == pytest.approx(2.72504155)
+
+
+def test_context_fill_is_the_last_messages_context_over_the_models_window():
+    usage = {"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 140_000,
+             "cache_creation_input_tokens": 9000}
+    working = events(said("m1", text("a"), usage={"input_tokens": 5}), said("m2", text("b"), usage=usage))
+
+    # Before the session's result: the window Claude's models have today.
+    assert node(parse_log(working, live=True), "implement")["context"] == {
+        "tokens": 150_000, "window": 1_000_000, "percent": 15.0
+    }
+    # After it: the window its result names for the model.
+    result = {**session_result("s", IMPLEMENTED), "modelUsage": {"claude-opus-5-5": {"contextWindow": 200_000}}}
+    ended = parse_log(working + b"\n" + events(result))
+    assert node(ended, "implement")["context"] == {"tokens": 150_000, "window": 200_000, "percent": 75.0}
+
+
+def test_a_sub_agents_context_fill_is_its_own():
+    diagram = parse_log(
+        events(
+            said("m1", use("t1", "Agent", {"description": "Explore"}), usage={"input_tokens": 300_000}),
+            said("m2", text("x"), parent="t1", usage={"input_tokens": 20_000}, model="claude-haiku-4-5"),
+            said("m3", use("t2", "Skill", {"skill": "tdd"}), parent="t1", usage={"input_tokens": 50_000},
+                 model="claude-haiku-4-5"),
+            {**session_result("s", IMPLEMENTED), "modelUsage": {"claude-haiku-4-5": {"contextWindow": 200_000}}},
+        )
+    )
+
+    assert node(diagram, "implement")["context"]["percent"] == 30.0
+    assert node(diagram, "implement-1")["context"] == {"tokens": 50_000, "window": 200_000, "percent": 25.0}
+    assert node(diagram, "implement-2")["context"] is None  # a skill has no context of its own
+
+
+def test_a_live_run_marks_the_current_step_of_the_working_node():
+    diagram = parse_log(
+        events(said("m1", use("t1", "Bash", {"command": "ls"})), said("m2", text("Now the tests."))),
+        live=True,
+    )
+
+    steps = node(diagram, "implement")["steps"]
+    assert diagram["active"] == {"node": "implement", "step": 1, "command": "Now the tests."}
+    assert [step.get("current", False) for step in steps] == [False, True]
+    assert not any(step.get("current") for n in parse_log(recorded("spec-run"))["nodes"] for step in n["steps"])
+
+
+def test_a_call_never_answered_ends_with_its_session():
+    log = events(said("m1", use("t1", "Bash", {"command": "sleep 100"})))
+
+    assert node(parse_log(log, live=True), "implement")["steps"][0]["status"] == "running"
+    assert node(parse_log(log), "implement")["steps"][0]["status"] == "failed"

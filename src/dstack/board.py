@@ -22,9 +22,11 @@ from dstack.github import (
     PullRequest,
     closed_issues,
 )
-from dstack.runs import Runs, current_stage
+from dstack.runlog import ContextFill
+from dstack.runs import Runs, current_stage, main_context
 from dstack.spec_progress import SpecProgress
 from dstack.tasks import Task, queued_tasks
+from dstack.usage import Limits
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -40,7 +42,8 @@ class Group(IntEnum):
 
 
 Card = dict[str, Any]
-_Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
+# A run's id, the stage it has got to, when it started, and its main session's Context fill.
+_Run = tuple[str, str | None, str, ContextFill | None]
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
 
 
@@ -71,7 +74,9 @@ class Board:
         github: GitHubReader,
         runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
+        limits: Callable[[], Limits] | None = None,
     ) -> None:
+        """`limits` reads the Claude account's Limit windows, once per refresh."""
         self._config = config
         self._github = github
         # Where the run logs are; without it no card has a run.
@@ -84,6 +89,8 @@ class Board:
         self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
         self._repo_refreshed_at: dict[str, str] = {}
         self._refreshed_at: str | None = None
+        self._read_limits = limits
+        self._limits: Limits | None = None
         self._snapshot = self._build()
 
     def snapshot(self) -> dict[str, Any]:
@@ -98,6 +105,11 @@ class Board:
         once the snapshot is in place, for the watcher's hook to report.
         """
         bug: Exception | None = None
+        if self._read_limits is not None:
+            try:
+                self._limits = self._read_limits()
+            except Exception as error:  # noqa: BLE001 - the limits must not cost the board
+                bug = error
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
@@ -140,10 +152,13 @@ class Board:
         runs = self._runs.latest(repo) if self._runs else {}
 
         def run_of(issue: Issue, live: bool = False) -> _Run | None:
-            """The issue's latest run: its id, the stage it has got to, when it started."""
+            """The issue's latest run: its id, the stage it has got to, when it started, and
+            how full its main session's context is."""
             run_id = runs.get(issue.number)
             run = self._runs.read(run_id, live=live) if self._runs and run_id else None
-            return (run["id"], current_stage(run), run["started_at"]) if run else None
+            if run is None:
+                return None
+            return run["id"], current_stage(run), run["started_at"], main_context(run)
 
         def spec_of(task: Task) -> _Spec | None:
             """A spec's ticket count, and how many its latest run has merged so far."""
@@ -220,6 +235,8 @@ class Board:
             ],
             "refreshed_at": self._refreshed_at,
             "columns": columns,
+            # The Claude account's Limit windows; None when the board does not read them.
+            "limits": self._limits.to_json() if self._limits is not None else None,
         }
 
 
@@ -267,7 +284,7 @@ def _face(
     spec: _Spec | None = None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
-    run_id, stage, started_at = run or (None, None, None)
+    run_id, stage, started_at, context = run or (None, None, None, None)
     return {
         "repo": repo,
         "kind": kind,
@@ -282,6 +299,7 @@ def _face(
         "run_id": run_id,
         "stage": stage,
         "started_at": started_at,
+        "context": context,  # the Context fill of the run's main session
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.
         "tickets": spec.tickets if spec else None,

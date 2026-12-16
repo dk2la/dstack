@@ -6,11 +6,12 @@ import os
 import re
 import threading
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from dstack.runlog import Diagram, LogReader
+from dstack.runlog import STAGES, ContextFill, Diagram, LogReader
 
 # A run is one log file, `<runs folder>/<repo folder>/issue-<number>-<start>.log`, and its
 # id is the last two parts of that path. Each attempt at an issue writes a new file.
@@ -57,12 +58,68 @@ def latest_runs(runs_dir: Path, repo: str) -> dict[int, str]:
     return {issue: f"{folder}/{name}" for issue, (_, name) in latest.items()}
 
 
+# What follows the agent's sessions, in the order the run reaches it, and what the page
+# calls each part. The log holds none of it: it is what the watcher knows of the issue.
+AFTER_AGENT = (("push", "push + PR"), ("ci", "CI"), ("merge", "merge"), ("release", "release PR"))
+
+
+@dataclass(frozen=True)
+class Known:
+    """What the watcher knows of a run's issue beyond its log, from its last look at GitHub."""
+
+    pr_url: str | None = None  # the pull request the run opened, while it is open
+    merged: bool = False  # the issue is done: its pull request passed CI and was merged
+    release_url: str | None = None  # the release pull request that lists the issue
+
+
+def after_agent(diagram: Diagram, live: bool, known: Known | None) -> list[dict[str, Any]]:
+    """The stages after the agent's sessions: push + PR, CI, merge and release PR.
+
+    A stage the watcher knows nothing of is pending while the run is live and skipped
+    once it has ended, so missing data never shows as a failure. While the run is live
+    and its pull request is open with every session ended, CI is what it waits for.
+    """
+    known = known or Known()
+    sessions = [stage["status"] for stage in diagram.get("stages", ()) if stage["name"] in STAGES]
+    ended = "running" not in sessions and any(status == "done" for status in sessions)
+    unknown = "pending" if live else "skipped"
+    pushed = known.pr_url is not None or known.merged
+    statuses = {
+        "push": "done" if pushed else unknown,
+        "ci": "done" if known.merged else "running" if live and pushed and ended else unknown,
+        "merge": "done" if known.merged else unknown,
+        "release": "done" if known.release_url else unknown,
+    }
+    urls = {"push": known.pr_url, "release": known.release_url}
+    return [
+        {
+            "name": name,
+            "title": title,
+            "status": statuses[name],
+            "root": None,
+            "duration_ms": None,
+            "url": urls.get(name),
+        }
+        for name, title in AFTER_AGENT
+    ]
+
+
+def main_context(diagram: Diagram) -> ContextFill | None:
+    """The Context fill of the run's main session: the session of the latest stage that started."""
+    stage = current_stage(diagram)
+    roots = {s["name"]: s["root"] for s in diagram.get("stages", ())}
+    for node in diagram.get("nodes", ()):
+        if stage is not None and node["id"] == roots.get(stage):
+            return node.get("context")
+    return None
+
+
 def current_stage(diagram: Diagram) -> str | None:
     """The stage a run has got to: the last one that started, if any did."""
     started = [
         stage["name"]
         for stage in diagram.get("stages", ())
-        if stage["status"] not in ("pending", "skipped")
+        if stage["status"] not in ("pending", "skipped") and stage["name"] in STAGES
     ]
     return started[-1] if started else None
 
@@ -85,8 +142,11 @@ class Runs:
         """The id of the latest run of each issue of `repo` that has a log."""
         return latest_runs(self._dir, repo)
 
-    def read(self, run_id: str, *, live: bool = False) -> dict[str, Any] | None:
-        """The run with this id and its diagram, or None when the id names no run.
+    def read(
+        self, run_id: str, *, live: bool = False, known: Known | None = None
+    ) -> dict[str, Any] | None:
+        """The whole run with this id, or None when the id names no run: its sessions'
+        graph from the log, and the stages after them from what is `known` of its issue.
 
         Only a log file directly inside a repo folder of the runs folder is a run: an id
         cannot reach any other file, inside the runs folder or outside it.
@@ -117,6 +177,7 @@ class Runs:
             # An ended run took until its log was last written to.
             "duration_seconds": None if live else max(0, round(ended - start.timestamp())),
             **diagram,
+            "stages": [*diagram["stages"], *after_agent(diagram, live, known)],
         }
 
     def history(self, live: Collection[str] = ()) -> list[dict[str, Any]]:

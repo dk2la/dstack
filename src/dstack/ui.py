@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote
 
-from dstack.runs import Runs
+from dstack.runs import Known, Runs, main_context
 
 DEFAULT_PORT = 4747
 LOOPBACK = "127.0.0.1"
@@ -116,10 +116,40 @@ class UiServer:
         self._http.server_close()
 
     def _run(self, run_id: str) -> dict[str, Any] | None:
-        """A run and its diagram, or None when the id names no run."""
+        """A whole run, or None when the id names no run."""
         if self._runs is None:
             return None
-        return self._runs.read(run_id, live=run_id in self._live())
+        return self._runs.read(run_id, live=run_id in self._live(), known=self._known(run_id))
+
+    def _known(self, run_id: str) -> Known | None:
+        """What the board knows of the issue whose latest run this is. An earlier attempt
+        at the issue gets nothing: the issue's pull request is its latest run's."""
+        columns = self._board.snapshot().get("columns") or {}
+        for column, cards in columns.items():
+            for card in cards:
+                if card.get("run_id") != run_id:
+                    continue
+                if column == "done":
+                    # A finished issue's card links the release pull request that lists it.
+                    return Known(merged=True, release_url=card.get("pr_url"))
+                if card.get("kind") == "pull_request":
+                    return Known(pr_url=card.get("url"))
+                return Known(pr_url=card.get("pr_url"))
+        return None
+
+    def _board_now(self) -> Mapping[str, Any]:
+        """The board's snapshot, its Working cards with their runs' Context fill as it is
+        now: a run's log grows between two passes of the watcher."""
+        snapshot = self._board.snapshot()
+        columns = snapshot.get("columns") or {}
+        working = columns.get("working")
+        if self._runs is None or not working:
+            return snapshot
+        cards: list[dict[str, Any]] = []
+        for card in working:
+            run = self._runs.read(card["run_id"], live=True) if card.get("run_id") else None
+            cards.append({**card, "context": main_context(run) if run else card.get("context")})
+        return {**snapshot, "columns": {**columns, "working": cards}}
 
     def _history(self) -> dict[str, Any]:
         """Every past run, newest first."""
@@ -141,7 +171,7 @@ class UiServer:
                 elif route == "/":
                     self._send("text/html; charset=utf-8", ui._page)
                 elif route == "/api/board":
-                    self._send_json(ui._board.snapshot())
+                    self._send_json(ui._board_now())
                 elif route == "/api/history":
                     self._send_json(ui._history())
                 elif route.startswith(RUN_ROUTE):
