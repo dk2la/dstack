@@ -62,9 +62,9 @@ class Board:
     """Holds the latest snapshot of the board.
 
     `refresh()` runs on the watcher's thread and is the only place GitHub is asked
-    anything. `snapshot()` is what the page's server reads: it returns a finished
-    snapshot that is never changed afterwards, so reading one takes no lock and can
-    never hold up a pass.
+    anything. `snapshot()` returns a finished snapshot that is never changed afterwards,
+    so reading one takes no lock and can never hold up a pass; `current()`, what the
+    page's server serves, is that snapshot with its working cards' runs read again.
     """
 
     def __init__(
@@ -95,6 +95,22 @@ class Board:
     def snapshot(self) -> dict[str, Any]:
         """The board as of the last refresh. Treat it as read-only."""
         return self._snapshot
+
+    def current(self) -> dict[str, Any]:
+        """The board as of the last refresh, with each working card's stage and Context
+        fill read again from its run's log: GitHub is asked once a pass, but a run moves
+        on in seconds. The snapshot itself is left as it was."""
+        board = self._snapshot
+        working = board.get("columns", {}).get("working", [])
+        if self._runs is None or not any(card["run_id"] for card in working):
+            return board
+        cards = []
+        for card in working:
+            run = self._runs.read(card["run_id"], live=True) if card["run_id"] else None
+            if run is not None:
+                card = {**card, "stage": current_stage(run), "context": run["context"]}
+            cards.append(card)
+        return {**board, "columns": {**board["columns"], "working": cards}}
 
     def refresh(self) -> None:
         """Ask GitHub for every repo's cards. A repo that fails keeps the ones it had.

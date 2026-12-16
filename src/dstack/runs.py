@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from dstack.runlog import Diagram, LogReader
+from dstack.runlog import PIPELINE_ORDER, Diagram, LogReader
 
 # A run is one log file, `<runs folder>/<repo folder>/issue-<number>-<start>.log`, and its
 # id is the last two parts of that path. Each attempt at an issue writes a new file.
@@ -58,13 +58,18 @@ def latest_runs(runs_dir: Path, repo: str) -> dict[int, str]:
 
 
 def current_stage(diagram: Diagram) -> str | None:
-    """The stage a run has got to: the last one that started, if any did."""
+    """The stage a run has got to: the last one that started, in the order the pipeline
+    takes them (push + PR before the PR review), if any did."""
     started = [
         stage["name"]
         for stage in diagram.get("stages", ())
         if stage["status"] not in ("pending", "skipped")
     ]
-    return started[-1] if started else None
+    return max(started, key=_pipeline_index, default=None)
+
+
+def _pipeline_index(name: str) -> int:
+    return PIPELINE_ORDER.index(name) if name in PIPELINE_ORDER else -1
 
 
 class Runs:
