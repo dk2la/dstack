@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, TypedDict, TypeVar, cast
 
 from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
@@ -27,6 +27,10 @@ STAGE_TITLES = {
 STATUSES: frozenset[str] = frozenset({"pending", "running", "done", "failed", "skipped"})
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
+# The context window of a model the session's result has not named yet: every model's
+# window today.
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+SYNTHETIC_MODEL = "<synthetic>"  # what Claude Code names a message it made up itself
 LABEL_LIMIT = 80
 TARGET_LIMIT = 160
 # How much of a tool's output a step keeps; past it, the output is cut and marked trimmed.
@@ -75,6 +79,32 @@ class Node(TypedDict):
     # group, named after its first one, and are shown side by side. Only sub-agents
     # have one.
     group: str | None
+    spend: Spend
+    # How full its context is: only sessions and sub-agents have a context of their own,
+    # and only once they have sent a message.
+    context: ContextFill | None
+
+
+class Spend(TypedDict):
+    """What a node consumed. Tokens are those of the messages it sent itself, so the
+    nodes' tokens add up to the run's. The cost is Claude's API-equivalent figure for a
+    whole session, so only a session has one."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    duration_ms: int | None
+    steps: int
+    cost_usd: float | None
+
+
+class ContextFill(TypedDict):
+    """The input, cache-read and cache-creation tokens of the last message sent in a
+    context, over the model's context window; `fill` is the share, from 0 to 1."""
+
+    tokens: int
+    window: int
+    fill: float
 
 
 def parse_log(data: bytes, *, live: bool = False) -> Diagram:
@@ -139,6 +169,8 @@ class _Stage:
         self.status: Status = "pending"
         self.duration_ms: int | None = None
         self.answer: Any = None  # the session's structured result
+        self.cost_usd: float | None = None  # the API-equivalent cost its last result reported
+        self.windows: dict[str, int] = {}  # each model's context window, from its last result
         self.root = _node(name, name, "session", name, "pending")
         self.nodes = [self.root]
         self.by_call: dict[str, Node] = {}  # the node each call created
@@ -151,6 +183,44 @@ class _Stage:
         # The tool calls waiting for their answer, with the time each was made.
         self.waiting: dict[str, tuple[ToolStep, datetime | None]] = {}
         self.active: Node | None = None  # the node that last received a step
+        self.tallies: dict[str, _Tally] = {self.root["id"]: _Tally()}  # per node id
+        self.senders: dict[str, _Tally] = {}  # the tally of each message's sender
+
+
+class _Tally:
+    """What a node consumed so far, as read; its Spend is worked out from it."""
+
+    def __init__(self) -> None:
+        # Usage per message: input, output and cache-read tokens. A message is logged
+        # once per content block; the copies carry the same usage, so a message
+        # counts once, with the usage it was last logged with.
+        self.messages: dict[str, tuple[int, int, int]] = {}
+        self.tokens = (0, 0, 0)  # the sum over its messages
+        # When it was first and last at work, in milliseconds, from the events' times.
+        self.start: float | None = None
+        self.end: float | None = None
+        self.reported_ms: int | None = None  # the duration Claude reported, if it did
+        # The context of the last message sent in its context: tokens, and the model.
+        self.context: tuple[int, str] | None = None
+
+    def touch(self, at: float | None) -> None:
+        if at is not None:
+            self.start = at if self.start is None else min(self.start, at)
+            self.end = at if self.end is None else max(self.end, at)
+
+    def span_ms(self) -> int | None:
+        return None if self.start is None or self.end is None else round(self.end - self.start)
+
+    def count(self, message_id: Any, usage: tuple[int, int, int]) -> None:
+        before = (0, 0, 0)
+        if isinstance(message_id, str) and message_id:
+            before = self.messages.get(message_id, before)
+            self.messages[message_id] = usage
+        self.tokens = (
+            self.tokens[0] + usage[0] - before[0],
+            self.tokens[1] + usage[1] - before[1],
+            self.tokens[2] + usage[2] - before[2],
+        )
 
 
 def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
@@ -163,6 +233,19 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "steps": [],
         "ticket": None,
         "group": None,
+        "spend": _no_spend(),
+        "context": None,
+    }
+
+
+def _no_spend() -> Spend:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "duration_ms": None,
+        "steps": 0,
+        "cost_usd": None,
     }
 
 
@@ -193,7 +276,9 @@ class _Run:
         stage = self.stage
         if stage is None:
             return
+        self._touch(stage, event)
         if kind == "assistant":
+            self._usage(stage, event)
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
                     self._call(stage, block, event)
@@ -214,6 +299,11 @@ class _Run:
             duration = event.get("duration_ms")
             if isinstance(duration, int) and not isinstance(duration, bool):
                 stage.duration_ms = (stage.duration_ms or 0) + duration  # the turns' time
+            # Each result reports the session's whole cost so far.
+            cost = event.get("total_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                stage.cost_usd = float(cost)
+            stage.windows.update(_windows(event.get("modelUsage")))
             # A session answers once per turn; the pipeline reads the last answer given.
             answer = event.get("structured_output")
             if isinstance(answer, dict):
@@ -255,6 +345,46 @@ class _Run:
         context = parent if isinstance(parent, str) else None
         return context, stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
 
+    def _touch(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """Note the event's time on the nodes at work where it happened: the session, the
+        sub-agent it came from, and the node whose step or message it is."""
+        at = _event_ms(event)
+        if at is None:
+            return
+        stage.tallies[stage.root["id"]].touch(at)
+        if event.get("type") not in ("assistant", "user"):
+            return
+        context, node = self._caller(stage, event)
+        agent = stage.agents.get(context) if context is not None else None
+        if agent is not None:
+            stage.tallies[agent["id"]].touch(at)
+        stage.tallies[node["id"]].touch(at)
+
+    def _usage(self, stage: _Stage, event: dict[str, Any]) -> None:
+        """Count an assistant message's tokens for the node that sent it, the one its
+        steps belong to, and note how full its context is."""
+        message = event.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or not isinstance(usage, dict):
+            return
+        message_id = message.get("id")
+        # A message stays with the node that sent its first block, even when that block
+        # started a skill that takes over.
+        tally = stage.senders.get(message_id) if isinstance(message_id, str) else None
+        if tally is None:
+            tally = stage.tallies[self._caller(stage, event)[1]["id"]]
+            if isinstance(message_id, str):
+                stage.senders[message_id] = tally
+        input_tokens, cache_read = _tokens(usage, "input_tokens"), _tokens(usage, "cache_read_input_tokens")
+        tally.count(message_id, (input_tokens, _tokens(usage, "output_tokens"), cache_read))
+        # The context the message was sent in belongs to its sub-agent, or the session.
+        model = message.get("model")
+        if isinstance(model, str) and model != SYNTHETIC_MODEL:
+            parent = event.get("parent_tool_use_id")
+            owner = stage.agents.get(parent, stage.root) if isinstance(parent, str) else stage.root
+            filled = input_tokens + cache_read + _tokens(usage, "cache_creation_input_tokens")
+            stage.tallies[owner["id"]].context = (filled, model)
+
     def _call(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
         """A tool call. A skill or a sub-agent becomes a node; any other call is a
         step of the node that made it."""
@@ -283,6 +413,8 @@ class _Run:
         if kind == "agent":
             self._group(stage, caller, node)
         stage.nodes.append(node)
+        stage.tallies[node["id"]] = _Tally()
+        stage.tallies[node["id"]].touch(_event_ms(event))
         self.edges.append({"from": caller["id"], "to": node["id"]})
         if isinstance(call_id, str):
             stage.by_call[call_id] = node
@@ -337,6 +469,10 @@ class _Run:
         elif subtype == "task_notification":
             stage.background.add(call_id)  # its call's answer, if any is still to come, says less
             node["status"] = "done" if event.get("status") == "completed" else "failed"
+            usage = event.get("usage")
+            reported = usage.get("duration_ms") if isinstance(usage, dict) else None
+            if isinstance(reported, int) and not isinstance(reported, bool) and reported >= 0:
+                stage.tallies[node["id"]].reported_ms = reported
 
     def _pipeline_step(self, event: dict[str, Any]) -> None:
         """A step the pipeline took after the sessions: which stage, and how it went."""
@@ -366,7 +502,15 @@ class _Run:
                 waiting = node is stage.root or node["status"] == "running"
                 node_status: Status = status if waiting else node["status"]
                 steps = [_step_shown(step, status) for step in node["steps"]]
-                nodes.append({**node, "status": node_status, "steps": steps})
+                nodes.append(
+                    {
+                        **node,
+                        "status": node_status,
+                        "steps": steps,
+                        "spend": self._spend(stage, node),
+                        "context": _context(stage, stage.tallies[node["id"]]),
+                    }
+                )
             if status == "running" and stage.active is not None:
                 active = {"node": stage.active["id"], "step": len(stage.active["steps"]) - 1}
         roots = {stage.name: stage.root["id"] for stage in self.stages}
@@ -385,12 +529,35 @@ class _Run:
             )
         return {
             "outcome": self._outcome(live, [stage["status"] for stage in stages]),
+            # What the whole run consumed: the sum of its nodes' Spend.
+            "spend": _total(nodes),
+            # The Context fill of the main session last at work.
+            "context": self._main_context(),
             "stages": stages,
             # The node at work in the stage still running, and what it is doing now.
             "active": active,
             "nodes": nodes,
             "edges": list(self.edges),
         }
+
+    def _spend(self, stage: _Stage, node: Node) -> Spend:
+        tally = stage.tallies[node["id"]]
+        input_tokens, output_tokens, cache_read = tally.tokens
+        duration = tally.reported_ms
+        if node is stage.root and stage.status != "running":
+            duration = stage.duration_ms  # the time of the session's turns
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read,
+            "duration_ms": tally.span_ms() if duration is None else duration,
+            "steps": len(node["steps"]),
+            "cost_usd": stage.cost_usd if node is stage.root else None,
+        }
+
+    def _main_context(self) -> ContextFill | None:
+        stage = self.stage or (self.stages[-1] if self.sessions_seen else None)
+        return None if stage is None else _context(stage, stage.tallies[stage.root["id"]])
 
     def _outcome(self, live: bool, statuses: list[str]) -> str:
         """How the run ended, as far as its log can tell: what followed the sessions
@@ -492,6 +659,78 @@ def _text(content: Any) -> str:
         parts = [block.get("text") for block in content if isinstance(block, dict)]
         return "\n".join(part for part in parts if isinstance(part, str))
     return ""
+
+
+def _total(nodes: list[Node]) -> Spend:
+    """What the run consumed: its nodes' tokens, steps and costs added up, and its
+    sessions' durations, since the work inside a session falls within its time. A
+    duration or cost that no node has stays None."""
+    total = _no_spend()
+    for node in nodes:
+        spent = node["spend"]
+        total["input_tokens"] += spent["input_tokens"]
+        total["output_tokens"] += spent["output_tokens"]
+        total["cache_read_tokens"] += spent["cache_read_tokens"]
+        total["steps"] += spent["steps"]
+        total["cost_usd"] = _add(total["cost_usd"], spent["cost_usd"])
+        if node["kind"] == "session":
+            total["duration_ms"] = _add(total["duration_ms"], spent["duration_ms"])
+    return total
+
+
+_Number = TypeVar("_Number", int, float)
+
+
+def _add(total: _Number | None, more: _Number | None) -> _Number | None:
+    return total if more is None else more if total is None else total + more
+
+
+def _context(stage: _Stage, tally: _Tally) -> ContextFill | None:
+    if tally.context is None:
+        return None
+    tokens, model = tally.context
+    window = _window(stage.windows, model)
+    return {"tokens": tokens, "window": window, "fill": round(tokens / window, 6)}
+
+
+def _window(windows: dict[str, int], model: str) -> int:
+    """A model's context window, as its session's result reported it. The result may
+    name the model without the date its messages carry."""
+    if model in windows:
+        return windows[model]
+    named = [name for name in windows if model.startswith(name)]
+    return windows[max(named, key=len)] if named else DEFAULT_CONTEXT_WINDOW
+
+
+def _windows(usage: Any) -> dict[str, int]:
+    """The context window of each model in a result's `modelUsage`."""
+    if not isinstance(usage, dict):
+        return {}
+    windows: dict[str, int] = {}
+    for model, used in usage.items():
+        window = used.get("contextWindow") if isinstance(used, dict) else None
+        if isinstance(model, str) and isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            windows[model] = window
+    return windows
+
+
+def _event_ms(event: dict[str, Any]) -> float | None:
+    """When an event was logged, in milliseconds since the epoch, if it says: a message
+    by its `timestamp`, any other event by the time the agent runner wrote it."""
+    for key in ("timestamp", "written_at"):
+        stamp = event.get(key)
+        if isinstance(stamp, str):
+            try:
+                return datetime.fromisoformat(stamp).timestamp() * 1000
+            except (ValueError, OverflowError, OSError):
+                continue
+    return None
+
+
+def _tokens(usage: dict[str, Any], key: str) -> int:
+    """A token count from a usage record; 0 when it is missing or not a count."""
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _time(event: dict[str, Any]) -> datetime | None:
