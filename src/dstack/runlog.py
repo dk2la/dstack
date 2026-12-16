@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, TypedDict
+from datetime import datetime
+from typing import Any, Literal, TypedDict, cast
 
 from dstack.spec_progress import TICKET_DESCRIPTION, reported_tickets
 
@@ -13,7 +14,9 @@ STAGE_TITLES = {"implement": "implement", "review": "PR review", "fix": "fix"}
 SKILL_TOOL = "Skill"
 AGENT_TOOLS = frozenset({"Agent", "Task"})  # the sub-agent tool, under its current and old name
 LABEL_LIMIT = 80
-COMMAND_LIMIT = 160
+TARGET_LIMIT = 160
+# How much of a tool's output a step keeps; past it, the output is cut and marked trimmed.
+OUTPUT_LIMIT = 20_000
 # The argument that says what a command did, the first one a call has: the shell
 # command, the file, the search pattern.
 SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path", "query", "url")
@@ -21,6 +24,29 @@ SUMMARY_ARGUMENTS = ("command", "file_path", "notebook_path", "pattern", "path",
 Diagram = dict[str, Any]
 Status = Literal["pending", "running", "done", "failed", "skipped"]
 Kind = Literal["session", "skill", "agent"]
+StepStatus = Literal["running", "done", "failed"]
+
+
+class ToolStep(TypedDict):
+    """A tool call a node made, other than starting a skill or a sub-agent."""
+
+    type: Literal["tool"]
+    tool: str
+    target: str | None  # what the call was pointed at, one line: the command, the file
+    status: StepStatus  # running until the call is answered
+    duration_ms: int | None  # from the call to its answer, when the log has both times
+    output: str | None  # what the tool answered, None until it has
+    trimmed: bool  # whether `output` was cut at OUTPUT_LIMIT
+
+
+class MessageStep(TypedDict):
+    """What the agent said. Its thinking is not a step."""
+
+    type: Literal["message"]
+    text: str
+
+
+Step = ToolStep | MessageStep
 
 
 class Node(TypedDict):
@@ -29,7 +55,7 @@ class Node(TypedDict):
     kind: Kind
     label: str
     status: Status
-    commands: list[str]  # what it ran, in order, one short line each
+    steps: list[Step]  # what it did, in order
     ticket: int | None  # the spec's ticket a sub-agent built or merged
     # Sub-agents started together by one caller and at work at the same time share a
     # group, named after its first one, and are shown side by side. Only sub-agents
@@ -108,7 +134,9 @@ class _Stage:
         self.background: set[str] = set()
         self.latest_skill: dict[str | None, Node] = {}  # per context
         self.groups: dict[str, list[Node]] = {}  # the latest group of sub-agents, per caller
-        self.active: Node | None = None  # the node that last received a command
+        # The tool calls waiting for their answer, with the time each was made.
+        self.waiting: dict[str, tuple[ToolStep, datetime | None]] = {}
+        self.active: Node | None = None  # the node that last received a step
 
 
 def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
@@ -118,7 +146,7 @@ def _node(id: str, stage: str, kind: Kind, label: str, status: Status) -> Node:
         "kind": kind,
         "label": label,
         "status": status,
-        "commands": [],
+        "steps": [],
         "ticket": None,
         "group": None,
     }
@@ -146,11 +174,13 @@ class _Run:
         if kind == "assistant":
             for block in _blocks(event):
                 if block.get("type") == "tool_use":
-                    self._call(stage, block, event.get("parent_tool_use_id"))
+                    self._call(stage, block, event)
+                elif block.get("type") == "text":
+                    self._message(stage, block, event)
         elif kind == "user":
             for block in _blocks(event):
                 if block.get("type") == "tool_result":
-                    self._result(stage, block)
+                    self._result(stage, block, event)
         elif kind == "system":
             self._task(stage, event)
         elif kind == "result":
@@ -195,15 +225,20 @@ class _Run:
         if self.stage is not None:
             self._set(self.stage, "running")
 
-    def _call(self, stage: _Stage, block: dict[str, Any], parent: Any) -> None:
+    def _caller(self, stage: _Stage, event: dict[str, Any]) -> tuple[str | None, Node]:
+        """Where `event` happened (the sub-agent's call id, or None for the main session)
+        and the node it belongs to: the skill last triggered there; before any skill, the
+        sub-agent it happened in, or the session itself."""
+        parent = event.get("parent_tool_use_id")
+        context = parent if isinstance(parent, str) else None
+        return context, stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
+
+    def _call(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
         """A tool call. A skill or a sub-agent becomes a node; any other call is a
-        command of the node that made it."""
+        step of the node that made it."""
         name, call_id, arguments = block.get("name"), block.get("id"), block.get("input")
         arguments = arguments if isinstance(arguments, dict) else {}
-        context = parent if isinstance(parent, str) else None
-        # The caller is the skill last triggered where the call was made; before any
-        # skill, it is the sub-agent the call was made in, or the session itself.
-        caller = stage.latest_skill.get(context) or stage.agents.get(context or "", stage.root)
+        context, caller = self._caller(stage, event)
         kind: Kind
         if name == SKILL_TOOL:
             kind, label = "skill", arguments.get("skill")
@@ -211,8 +246,11 @@ class _Run:
             kind, label = "agent", arguments.get("description") or arguments.get("subagent_type")
         else:
             if isinstance(name, str) and name.strip():
-                caller["commands"].append(_command(name, arguments))
+                step = _tool_step(name, arguments)
+                caller["steps"].append(step)
                 stage.active = caller
+                if isinstance(call_id, str):
+                    stage.waiting[call_id] = (step, _time(event))
             return
         if not isinstance(label, str) or not label.strip():
             label = "skill" if kind == "skill" else "sub-agent"
@@ -231,6 +269,14 @@ class _Run:
         if kind == "skill":
             stage.latest_skill[context] = node
 
+    def _message(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
+        """What the agent said: a step of the node it was said in."""
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            _, node = self._caller(stage, event)
+            node["steps"].append({"type": "message", "text": text.strip()})
+            stage.active = node
+
     def _group(self, stage: _Stage, caller: Node, node: Node) -> None:
         """Put a new sub-agent beside its caller's latest ones while all of them are still
         at work; once any of them is done, it starts a group of its own."""
@@ -241,8 +287,17 @@ class _Run:
             group = stage.groups[caller["id"]] = [node]
         node["group"] = group[0]["id"]
 
-    def _result(self, stage: _Stage, block: dict[str, Any]) -> None:
+    def _result(self, stage: _Stage, block: dict[str, Any], event: dict[str, Any]) -> None:
         call_id = block.get("tool_use_id")
+        waiting = stage.waiting.pop(call_id, None) if isinstance(call_id, str) else None
+        if waiting is not None:
+            step, called = waiting
+            step["status"] = "failed" if block.get("is_error") else "done"
+            answered = _time(event)
+            if called is not None and answered is not None:
+                step["duration_ms"] = max(0, round((answered - called).total_seconds() * 1000))
+            output = _text(block.get("content"))
+            step["output"], step["trimmed"] = output[:OUTPUT_LIMIT], len(output) > OUTPUT_LIMIT
         node = stage.by_call.get(call_id) if isinstance(call_id, str) else None
         if node is not None and call_id not in stage.background:
             node["status"] = "failed" if block.get("is_error") else "done"
@@ -269,7 +324,7 @@ class _Run:
         only, so a log can be read on after a diagram of it was asked for."""
         stages: list[dict[str, Any]] = []
         nodes: list[Node] = []
-        active: dict[str, str] | None = None
+        active: dict[str, Any] | None = None
         for stage in self.stages:
             status = stage.status
             if not live and status == "running":
@@ -279,9 +334,10 @@ class _Run:
             for node in stage.nodes:
                 waiting = node is stage.root or node["status"] == "running"
                 shown: Status = status if waiting else node["status"]
-                nodes.append({**node, "status": shown, "commands": list(node["commands"])})
+                steps = [_shown(step, status) for step in node["steps"]]
+                nodes.append({**node, "status": shown, "steps": steps})
             if status == "running" and stage.active is not None:
-                active = {"node": stage.active["id"], "command": stage.active["commands"][-1]}
+                active = {"node": stage.active["id"], "step": len(stage.active["steps"]) - 1}
             stages.append(
                 {
                     "name": stage.name,
@@ -342,20 +398,59 @@ class _Run:
         return "done"
 
 
+def _shown(step: Step, stage_status: Status) -> Step:
+    """A copy of `step` as of now: a call still waiting for its answer once its session
+    is no longer at work was interrupted."""
+    if step["type"] == "tool" and step["status"] == "running" and stage_status != "running":
+        return {**step, "status": "failed"}
+    return cast(Step, dict(step))
+
+
 def _any(findings: Any) -> bool:
     """Whether a findings list from a session holds any finding."""
     return isinstance(findings, list) and any(str(item).strip() for item in findings)
 
 
-def _command(tool: str, arguments: dict[str, Any]) -> str:
-    """One short line for a command: the tool's name and what it was pointed at."""
-    tool = _cut(_one_line(tool), LABEL_LIMIT)
+def _tool_step(tool: str, arguments: dict[str, Any]) -> ToolStep:
+    """A call to `tool`, waiting for its answer: the tool's name and what it was pointed at."""
+    target = None
     for key in SUMMARY_ARGUMENTS:
         value = arguments.get(key)
         summary = _one_line(value) if isinstance(value, str) else ""
         if summary:
-            return f"{tool}: {_cut(summary, COMMAND_LIMIT)}"
-    return tool
+            target = _cut(summary, TARGET_LIMIT)
+            break
+    return {
+        "type": "tool",
+        "tool": _cut(_one_line(tool), LABEL_LIMIT),
+        "target": target,
+        "status": "running",
+        "duration_ms": None,
+        "output": None,
+        "trimmed": False,
+    }
+
+
+def _text(content: Any) -> str:
+    """A tool's answer as text: a string, or the text of a list of content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [block.get("text") for block in content if isinstance(block, dict)]
+        return "\n".join(part for part in parts if isinstance(part, str))
+    return ""
+
+
+def _time(event: dict[str, Any]) -> datetime | None:
+    """When `event` was written, if it says."""
+    stamp = event.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 def _cut(text: str, limit: int) -> str:

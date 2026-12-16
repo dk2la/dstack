@@ -88,26 +88,34 @@ def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
     assert {"from": "implement", "to": "implement-1"} in run["edges"]
 
 
-def test_a_run_lists_the_commands_of_each_node_in_order(page: Page):
+def step_lines(node: dict[str, Any]) -> list[str]:
+    """A node's steps, one line each: what the agent said, or the tool and its target."""
+    return [
+        step["text"] if step["type"] == "message" else " ".join(filter(None, (step["tool"], step["target"])))
+        for step in node["steps"]
+    ]
+
+
+def test_a_run_lists_the_steps_of_each_node_in_order(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "implement-review-fix"))
 
-    assert {node["id"]: node["commands"] for node in run["nodes"]} == {
-        "implement": ["Bash: git status"],
-        "implement-1": ["Read: /work/src/app.py"],
+    assert {node["id"]: step_lines(node) for node in run["nodes"]} == {
+        "implement": ["Reading the issue.", "Bash git status"],
+        "implement-1": ["Read /work/src/app.py"],
         "implement-2": ["StructuredOutput"],
-        "implement-3": ["Bash: git diff develop"],
-        "implement-4": ["Bash: gh issue view 7"],
+        "implement-3": ["Bash git diff develop"],
+        "implement-4": ["Bash gh issue view 7"],
         "review": [],
-        "review-1": ["Bash: git diff"],
-        "fix": ["Bash: uv run pytest"],
+        "review-1": ["Bash git diff"],
+        "fix": ["Bash uv run pytest"],
     }
 
 
-def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
+def test_a_sub_agent_the_log_records_nothing_inside_has_no_steps(page: Page):
     run = page.run(page.log(DEMO, 7, "20261212-100000", "failed-agent"))
 
     agents = [node for node in run["nodes"] if node["kind"] == "agent"]
-    assert [node["commands"] for node in agents] == [[], []]
+    assert [node["steps"] for node in agents] == [[], []]
     assert [edge["from"] for edge in run["edges"]] == ["implement", "implement"]
 
 
@@ -320,8 +328,8 @@ def test_a_line_half_written_when_the_run_was_asked_for_is_read_once_it_is_whole
     after = page.run(run_id)
 
     assert page.run(run_id) == after  # asking again reads nothing twice
-    assert sum(len(node["commands"]) for node in after["nodes"]) == 1 + sum(
-        len(node["commands"]) for node in before["nodes"]
+    assert sum(len(node["steps"]) for node in after["nodes"]) == 1 + sum(
+        len(node["steps"]) for node in before["nodes"]
     )
 
 
@@ -334,7 +342,7 @@ def test_a_log_that_was_replaced_by_a_shorter_one_is_read_from_its_start(page: P
     assert statuses(page.run(run_id)) == {"implement": "done", "review": "skipped", "fix": "skipped"}
 
 
-def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
+def test_a_live_run_names_its_active_node_and_its_current_step(page: Page):
     page.github.add(DEMO, make_issue(7, labels=("agent-in-progress",)))
     run_id = page.log(DEMO, 7, "20261212-100000", "interrupted")
     page.board.refresh()
@@ -343,7 +351,8 @@ def test_a_live_run_names_its_active_node_and_what_it_is_doing_now(page: Page):
 
     active = next(node for node in run["nodes"] if node["id"] == run["active"]["node"])
     assert active["kind"] == "agent"
-    assert run["active"]["command"] == active["commands"][-1] == "Bash: ls"
+    assert run["active"]["step"] == len(active["steps"]) - 1
+    assert step_lines(active)[-1] == "Bash ls"
 
 
 def test_a_run_that_is_not_live_has_no_active_node(page: Page):
