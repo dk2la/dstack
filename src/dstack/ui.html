@@ -116,7 +116,6 @@
   }
   nav button:hover { color: var(--text); }
   nav button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
-  #run-attempts { color: var(--text); background: var(--bg); border-color: var(--border); cursor: default; }
   /* History: one row per run, newest first. */
   #history { max-width: 980px; border: 1px solid var(--border); border-radius: var(--radius); }
   #history:has(> .empty) { border: 0; }
@@ -206,99 +205,135 @@
     cursor: pointer;
   }
   .card .open-run:hover, .card .open-run:focus-visible { color: var(--text); }
-  #run {
-    /* the three stages side by side, and the padding around them; a stage with
-       sub-agents side by side is wider, and the diagram scrolls */
-    width: min(986px, 96vw);
-    max-height: 92vh;
-    padding: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg);
-    color: var(--text);
-    box-shadow: none;
-  }
-  #run::backdrop { background: var(--backdrop); }
+  /* ---- The run view: one run, full screen under the header, at #run=<run id>. ---- */
+  body.run-open { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+  body.run-open > main, body.run-open > footer { display: none; }
+  #run-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   #run-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 16px;
-    padding: 14px 18px 10px;
+    padding: 10px 24px;
     border-bottom: 1px solid var(--border);
   }
   #run-head .about { flex: 1; min-width: 0; }
-  #run-title { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-  #run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 13px; }
+  #run-title { margin: 0; font-size: 15px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--text); overflow-wrap: anywhere; }
+  #run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 13px; }
   #run-meta > span:not(.outcome) { font-family: var(--font-mono); font-size: 12px; }
   #run-meta .outcome { display: flex; align-items: center; gap: 6px; font-weight: 500; }
-  #run-attempts, #run-close { font: inherit; font-size: 13px; border-radius: var(--radius); padding: 3px 10px; }
-  #run-close {
+  .run-button, #run-attempts {
+    font: inherit;
+    font-size: 13px;
     color: var(--text);
     background: var(--bg);
     border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 3px 10px;
     cursor: pointer;
   }
-  #run-close:hover { background: var(--surface); }
-  #run-body { padding: 16px 18px 18px; overflow: auto; }
-  #run-body p { margin: 0; }
-  #diagram { display: block; font-family: var(--font-sans); }
-  #diagram .node { cursor: pointer; outline: none; }
-  #diagram .node:focus-visible rect { stroke: var(--accent); stroke-width: 2; }
-  #diagram .node:hover rect { stroke-width: 2; }
-  #diagram .node.open rect { stroke-width: 2; fill: var(--surface); }
-  #diagram .node.active.open rect { fill: var(--status-working); }
-  /* The commands of the node that was opened, under the diagram. */
-  #node-commands { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
-  #node-commands h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-  #node-commands h3 .count { margin-left: 8px; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
-  #node-commands ol { margin: 0; padding-left: 2.6em; font-size: 12.5px; color: var(--muted); }
-  #node-commands li { padding: 1px 0; }
-  #node-commands code {
-    font-family: var(--font-mono);
-    color: var(--text);
-    overflow-wrap: anywhere;
+  .run-button:hover { background: var(--surface); }
+  #run-body { flex: 1; min-height: 0; display: flex; }
+  /* The canvas: the run's graph, panned and zoomed by the reader. */
+  #canvas {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    background: var(--bg);
+    background-image: radial-gradient(var(--border) 1px, transparent 1px);
+    background-size: 20px 20px;
+    touch-action: none;
+    cursor: grab;
   }
-  /* The diagram's colours are the page's: one per status, from the variables above. */
-  #diagram .stage-box { fill: var(--bg); stroke: var(--border); }
-  #diagram .stage-name {
+  #canvas.panning { cursor: grabbing; }
+  #canvas:focus { outline: none; }
+  #graph { display: block; width: 100%; height: 100%; font-family: var(--font-sans); }
+  #run-message { position: absolute; top: 20px; left: 24px; margin: 0; color: var(--muted); }
+  #zoom {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    display: flex;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+  }
+  #zoom button {
+    min-width: 34px;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: var(--text);
+    font: 13px/1.4 var(--font-mono);
+    cursor: pointer;
+  }
+  #zoom button + button { border-left: 1px solid var(--border); }
+  #zoom button:hover { background: var(--surface); }
+  /* The side panel of the node that was opened; the graph stays beside it. */
+  #node-panel {
+    width: min(440px, 45vw);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--border);
+    background: var(--bg);
+    animation: slide-in 0.15s ease-out;
+  }
+  @keyframes slide-in { from { transform: translateX(24px); opacity: 0; } }
+  #node-panel-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  #node-panel-title { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  #node-panel-title .count { display: block; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
+  #node-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
+  #node-panel-body p { margin: 0; }
+  #node-panel-body ol { margin: 0; padding-left: 2.4em; font-size: 12.5px; color: var(--muted); }
+  #node-panel-body li { padding: 1px 0; }
+  #node-panel-body code { font-family: var(--font-mono); color: var(--text); overflow-wrap: anywhere; }
+  /* The graph's colours are the page's: one per status, from the variables above. */
+  #graph .s-running { --status: var(--status-working); }
+  #graph .s-done { --status: var(--status-done); }
+  #graph .s-failed { --status: var(--status-failed); }
+  #graph .s-pending, #graph .s-skipped { --status: var(--muted); }
+  #graph .band-name {
     fill: var(--muted);
     font-size: 11px;
     font-weight: 500;
     letter-spacing: 0.06em;
     text-transform: uppercase;
   }
-  #diagram .stage-status { font-family: var(--font-mono); font-size: 11.5px; }
-  #diagram .node rect { fill: var(--bg); stroke-width: 1; }
-  #diagram .node .kind { font-size: 10px; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; }
-  #diagram .node .label { fill: var(--text); font-size: 12.5px; }
-  #diagram .node.session .label { font-weight: 500; }
-  #diagram .arrow { fill: none; stroke: var(--border); stroke-width: 1; }
-  #diagram #arrowhead path { fill: var(--border); }
-  #diagram .s-running { --status: var(--status-working); }
-  #diagram .s-done { --status: var(--status-done); }
-  #diagram .s-failed { --status: var(--status-failed); }
-  #diagram .s-pending, #diagram .s-skipped { --status: var(--muted); }
-  #diagram .node rect { stroke: var(--status); }
-  #diagram .node .kind, #diagram .stage-status { fill: var(--status); }
-  #diagram .node circle { fill: var(--status); }
-  #diagram .node.s-pending rect, #diagram .node.s-skipped rect { stroke-dasharray: 4 3; }
-  #diagram .node.s-pending .label, #diagram .node.s-skipped .label { fill: var(--muted); }
-  /* The node at work: the working colour, a gentle pulse, and what it is doing now. */
-  #diagram .node.active { --status: var(--status-working); }
-  #diagram .node.active rect {
-    stroke-width: 2;
-    fill: var(--status-working);
-    fill-opacity: 0.12;
-    animation: pulse 2s ease-in-out infinite;
-  }
-  #diagram .node .doing {
-    fill: var(--text);
-    font-family: var(--font-mono);
-    font-size: 11px;
-  }
+  #graph .band-status { fill: var(--status); font-family: var(--font-mono); font-size: 11.5px; }
+  #graph .band-line { stroke: var(--status); stroke-width: 2; }
+  #graph .band.s-pending .band-line, #graph .band.s-skipped .band-line { stroke-dasharray: 4 3; }
+  #graph .node { cursor: pointer; outline: none; }
+  #graph .node .card { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
+  #graph .node .stripe { fill: var(--status); }
+  #graph .node .icon { fill: none; stroke: var(--status); stroke-width: 1.5; }
+  #graph .node .kind { fill: var(--status); font-size: 10px; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; }
+  #graph .node .label { fill: var(--text); font-size: 12.5px; font-weight: 500; }
+  #graph .node .facts, #graph .node .doing { fill: var(--muted); font-family: var(--font-mono); font-size: 11px; }
+  #graph .node .doing { fill: var(--text); }
+  #graph .node:hover .card { stroke: var(--muted); }
+  #graph .node:focus-visible .card { stroke: var(--accent); stroke-width: 2; }
+  #graph .node.open .card { fill: var(--surface); stroke: var(--text); }
+  #graph .node.open:focus-visible .card { stroke: var(--accent); }
+  /* Future stages: grey and dashed. */
+  #graph .node.s-pending .card, #graph .node.s-skipped .card { stroke-dasharray: 4 3; }
+  #graph .node.s-pending .label, #graph .node.s-skipped .label { fill: var(--muted); font-weight: 400; }
+  /* The node at work: the working colour and a gentle pulse. */
+  #graph .node.active { --status: var(--status-working); }
+  #graph .node.active .card { stroke: var(--status-working); stroke-width: 2; animation: pulse 2s ease-in-out infinite; }
   @keyframes pulse {
     50% { stroke-opacity: 0.3; }
   }
+  #graph .edge { fill: none; stroke: var(--border); stroke-width: 1.5; }
+  #graph .edge.next { stroke: var(--muted); }
+  #graph .port { fill: var(--bg); stroke: var(--muted); stroke-width: 1.5; }
   /* Reduced motion: the same highlights, standing still. */
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -357,17 +392,34 @@
     <li><span class="dot failed"></span>Failed</li>
   </ul>
 </footer>
-<dialog id="run" aria-labelledby="run-title">
+<section id="run-view" aria-labelledby="run-title" hidden>
   <div id="run-head">
+    <button id="run-back" class="run-button" type="button">← Board</button>
     <div class="about">
-      <h3 id="run-title"></h3>
+      <h2 id="run-title"></h2>
       <div id="run-meta" class="muted"></div>
     </div>
     <select id="run-attempts" aria-label="Attempts at this issue" hidden></select>
-    <button id="run-close" type="button">Close</button>
   </div>
-  <div id="run-body"></div>
-</dialog>
+  <div id="run-body">
+    <div id="canvas">
+      <svg id="graph" role="group" aria-label="Graph of the run"><g id="viewport"></g></svg>
+      <p id="run-message" hidden></p>
+      <div id="zoom" role="group" aria-label="Zoom">
+        <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+        <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+        <button id="zoom-fit" type="button" aria-label="Fit the graph">fit</button>
+      </div>
+    </div>
+    <aside id="node-panel" aria-labelledby="node-panel-title" hidden>
+      <div id="node-panel-head">
+        <h3 id="node-panel-title" aria-live="polite"></h3>
+        <button id="node-panel-close" class="run-button" type="button" aria-label="Close the panel">×</button>
+      </div>
+      <div id="node-panel-body"></div>
+    </aside>
+  </div>
+</section>
 <script>
   "use strict";
   var POLL_MS = 5000;
@@ -505,14 +557,14 @@
     // A pull request's card already links to it; an issue's card adds the link.
     if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));
     // The whole card opens its run; the button is the same thing for the keyboard.
-    var open = element("button", "open-run", "Run diagram");
+    var open = element("button", "open-run", "Open run");
     open.type = "button";
     item.appendChild(open);
     item.addEventListener("click", function (event) {
       if (event.target.closest("a")) return;
       openRun(card.run_id, cardName(card), isPr
-        ? "No run: no agent run opened this pull request, so there is no diagram to show."
-        : "No run yet: no agent has started on this issue, so there is no diagram to show.");
+        ? "No run: no agent run opened this pull request, so there is no graph to show."
+        : "No run yet: no agent has started on this issue, so there is no graph to show.");
     });
     return item;
   }
@@ -632,19 +684,19 @@
     viewButtons[key].addEventListener("click", function () { showView(key); });
   });
 
-  // ---- The run panel: one run's flow diagram, opened from a card. ----
-  // It is a modal dialog laid over the board, so closing it leaves the board
-  // exactly where it was. The address remembers the open run as #run=<id>.
+  // ---- The run view: one run's graph, full screen, at #run=<run id>. ----
+  // Opening a run hides the board without losing its place: going back shows it
+  // again, scrolled where it was. The address names the open run.
 
   // The SVG namespace, taken from the browser so the page spells out no address.
   var SVG = new DOMParser().parseFromString("<svg></svg>", "text/html").body.firstChild.namespaceURI;
   var RUN_HASH = "#run=";
-  var RUN_POLL_MS = 2000; // how often a live run's diagram is asked for again
-  var STAGE_W = 300, STAGE_GAP = 24, STAGE_HEAD = 58;
-  var NODE_H = 40, NODE_GAP = 12, INDENT = 22, PAD = 12, MAX_INDENTS = 6;
-  // Side by side, a node is at least this wide; nodes of one row are this far apart.
-  var NODE_MIN_W = 120, LANE_MIN_W = 175, LANE_GAP = 10;
-  var DOING_H = 18; // what the active node grows by, for its "doing now" line
+  var RUN_POLL_MS = 2000; // how often a live run is asked for again
+  // The graph's grid: a node card, the room between columns and rows, and between stages.
+  var NODE_W = 230, NODE_H = 64, COL_GAP = 56, ROW_GAP = 24, BAND_GAP = 72, BAND_HEAD = 52;
+  var BAND_LINE = 38.5; // the height of the line under a stage's name and status
+  var DOING_H = 16; // what the working node grows by, for its "doing now" line
+  var ZOOM_MIN = 0.15, ZOOM_MAX = 3, ZOOM_STEP = 1.25, FIT_MARGIN = 32;
   var OUTCOMES = {
     done: ["done", "Done"],
     failed: ["failed", "Failed"],
@@ -653,24 +705,38 @@
     unknown: ["queued", "Outcome unknown"]
   };
   var STAGE_STATUS = {
-    pending: "not started",
+    pending: "pending",
     running: "running",
     done: "done",
     failed: "failed",
     skipped: "skipped"
   };
-  var KINDS = { session: "session", skill: "skill", agent: "sub-agent" };
-  var panel = document.getElementById("run");
+  var KINDS = { session: "session", skill: "skill", agent: "sub-agent", stage: "stage" };
+  var runView = document.getElementById("run-view");
   var runTitle = document.getElementById("run-title");
   var runMeta = document.getElementById("run-meta");
-  var runBody = document.getElementById("run-body");
-  var asked = 0; // counts openings, so a slow answer for a closed panel is dropped
+  var runMessage = document.getElementById("run-message");
+  var canvas = document.getElementById("canvas");
+  var graphSvg = document.getElementById("graph");
+  var viewport = document.getElementById("viewport");
+  var nodePanel = document.getElementById("node-panel");
+  var nodePanelTitle = document.getElementById("node-panel-title");
+  var nodePanelBody = document.getElementById("node-panel-body");
+  var attemptPicker = document.getElementById("run-attempts");
+  var asked = 0; // counts openings, so a slow answer for a run no longer open is dropped
   var runTimer = null; // the next look at a live run
   var runText = ""; // the run on screen, as it was received
-  var openNode = null; // the node whose commands are listed; kept while a live run is redrawn
-  var shownRun = null; // the run in the panel and the name it was opened under
+  var shownRun = null; // the run on screen and the name it was opened under
   var picking = null; // whose attempts the picker offers: a repo, an issue, the attempt chosen
-  var attemptPicker = document.getElementById("run-attempts");
+  var drawn = null; // the graph on screen: its nodes, edges and where each node went
+  var openNode = null; // the id of the node whose panel is open; kept while a live run is redrawn
+  var focusNode = null; // the id of the node the keyboard is on
+  var cameFrom = {}; // per node, the neighbour → last led to from it, so ← then → returns
+  var camera = { x: 0, y: 0, k: 1 }; // the canvas's pan and zoom
+  var following = true; // the canvas follows the working node until the reader moves it
+  var placed = false; // whether the camera has been placed for the run on screen
+  var boardScroll = 0; // where the board was scrolled when a run was opened
+  var returnFocus = null; // what had the focus when a run was opened
 
   function cardName(card) {
     var kind = card.kind === "pull_request" ? " PR #" : " #";
@@ -698,223 +764,456 @@
     return text.length > fits ? text.slice(0, fits - 1) + "…" : text;
   }
 
-  // Where every node of a stage goes: one row each, in the order the work was
-  // triggered, indented one step under the node that triggered it. Sub-agents of one
-  // group (started together, at work at the same time) share a row, side by side,
-  // each with what it triggered in its own lane underneath. `heightOf(node)` is how
-  // tall a node's box is. Gives the boxes, with x from the stage's left edge, and the
-  // width and height the stage needs.
-  function placeStage(stage, nodes, arrows, heightOf) {
-    var children = {}, byId = {}, seen = {}, boxes = [];
-    nodes.forEach(function (node) { byId[node.id] = node; });
-    arrows.forEach(function (arrow) {
-      if (byId[arrow.from] && byId[arrow.to]) {
-        (children[arrow.from] = children[arrow.from] || []).push(arrow.to);
+  // ---- The graph model: what the run read gives, as nodes and edges to draw. ----
+  // Not tied to any number of stages or nodes: stages run left to right in the order
+  // the run gives them, each starting from its root node, and a node's "started" edges
+  // lead to the skills and sub-agents it started. A stage whose root is not among the
+  // nodes (one the log knows nothing of) gets a stage node of its own. Consecutive
+  // stages are joined by a "next" edge, root to root.
+  function runGraph(run) {
+    var byId = {}, nodes = [], edges = [], roots = [];
+    (run.nodes || []).forEach(function (node) {
+      if (!node || typeof node.id !== "string" || byId[node.id]) return;
+      byId[node.id] = node;
+      nodes.push(node);
+    });
+    var stages = (run.stages || []).filter(function (stage) { return stage && stage.name; });
+    stages.forEach(function (stage) {
+      var root = byId[stage.root];
+      if (!root) {
+        root = {
+          id: "stage:" + stage.name, stage: stage.name, kind: "stage",
+          label: stage.title || stage.name, status: stage.status
+        };
+        byId[root.id] = root;
+        nodes.push(root);
+      }
+      if (roots.length) edges.push({ from: roots[roots.length - 1].id, to: root.id, kind: "next" });
+      roots.push(root);
+    });
+    (run.edges || []).forEach(function (edge) {
+      if (edge && byId[edge.from] && byId[edge.to] && edge.from !== edge.to) {
+        edges.push({ from: edge.from, to: edge.to, kind: "started" });
       }
     });
-    // Each node in one place only, even if the arrows say otherwise.
-    function claim(ids) {
-      return ids.filter(function (id) {
-        if (seen[id]) return false;
-        seen[id] = true;
-        return true;
-      });
-    }
-    // Siblings in rows: a group's members, in a row of their own.
-    function rows(ids) {
-      var out = [];
-      ids.forEach(function (id) {
-        var group = byId[id].group, last = out[out.length - 1];
-        if (group && last && byId[last[0]].group === group) last.push(id);
-        else out.push([id]);
-      });
-      return out;
-    }
-    // A tree of what each node triggered, every node claimed once, in order.
-    function tree(id) {
-      return { id: id, rows: rows(claim(children[id] || [])).map(function (row) {
-        return row.map(tree);
-      }) };
-    }
-    var top = byId[stage.root] ? claim([stage.root]).map(tree) : [];
-    // A node nothing points at still gets its row, one step under the stage's root.
-    nodes.forEach(function (node) {
-      if (seen[node.id]) return;
-      var item = tree(claim([node.id])[0]);
-      if (top.length) top[0].rows.push([item]);
-      else top.push(item);
-    });
-
-    function step(depth) { return depth < MAX_INDENTS ? INDENT : 0; }
-    // How wide a node and all it triggered must be.
-    function need(item, depth) {
-      return Math.max(NODE_MIN_W, step(depth) + needRows(item.rows, depth + 1));
-    }
-    function needRows(list, depth) {
-      return list.reduce(function (widest, row) {
-        var lane = row.length > 1 ? LANE_MIN_W : 0;
-        var each = Math.max.apply(null, row.map(function (item) { return Math.max(lane, need(item, depth)); }));
-        return Math.max(widest, row.length * each + (row.length - 1) * LANE_GAP);
-      }, 0);
-    }
-    function place(item, x, width, y, depth, lane) {
-      var node = byId[item.id], height = heightOf(node);
-      boxes.push({ node: node, x: x, y: y, width: width, height: height, lane: lane });
-      return placeRows(item.rows, x + step(depth), width - step(depth), y + height + NODE_GAP, depth + 1);
-    }
-    function placeRows(list, x, width, y, depth) {
-      list.forEach(function (row) {
-        if (row.length === 1) {
-          y = place(row[0], x, width, y, depth, false);
-          return;
-        }
-        var each = (width - (row.length - 1) * LANE_GAP) / row.length, bottom = y;
-        row.forEach(function (item, index) {
-          bottom = Math.max(bottom, place(item, x + index * (each + LANE_GAP), each, y, depth, true));
-        });
-        y = bottom;
-      });
-      return y;
-    }
-    var list = top.map(function (item) { return [item]; });
-    var width = Math.max(STAGE_W, 2 * PAD + needRows(list, 0));
-    var height = placeRows(list, PAD, width - 2 * PAD, STAGE_HEAD, 0);
-    return { boxes: boxes, width: width, height: height };
+    return { stages: stages, roots: roots, nodes: nodes, byId: byId, edges: edges };
   }
 
-  // `onOpen(node, box)` is called when a node is clicked, or chosen from the keyboard.
+  // Where each node goes. Each stage is a band of columns, left to right: its root in
+  // the first, what the root started in the next, and so on. A node's children are
+  // stacked under each other, the first beside it; nodes started together, such as a
+  // spec's ticket sub-agents, are a column of parallel nodes. `heightOf(node)` is
+  // how tall a node's card is. Gives each node's box, the stage bands, and the size.
+  function layoutGraph(graph, heightOf) {
+    var children = {}, boxes = {}, bands = [], ends = {}, left = 0, bottom = BAND_HEAD;
+    graph.edges.forEach(function (edge) {
+      if (edge.kind === "started") (children[edge.from] = children[edge.from] || []).push(edge.to);
+    });
+    var rowH = NODE_H + ROW_GAP + Math.max(0, Math.max.apply(null, [0].concat(graph.nodes.map(function (node) {
+      return heightOf(node) - NODE_H;
+    }))));
+    graph.stages.forEach(function (stage, index) {
+      var root = graph.roots[index], row = 0, deepest = 0, seen = {};
+      function place(id, depth) {
+        seen[id] = true;
+        deepest = Math.max(deepest, depth);
+        var node = graph.byId[id];
+        boxes[id] = {
+          x: left + depth * (NODE_W + COL_GAP), y: BAND_HEAD + row * rowH,
+          width: NODE_W, height: heightOf(node), depth: depth
+        };
+        var own = (children[id] || []).filter(function (child) {
+          return !seen[child] && !boxes[child] && graph.byId[child].stage === stage.name;
+        });
+        if (!own.length) row += 1;
+        own.forEach(function (child) { if (!seen[child]) place(child, depth + 1); });
+      }
+      place(root.id, 0);
+      // A node nothing in its stage started still gets a place, one column in.
+      graph.nodes.forEach(function (node) {
+        if (node.stage === stage.name && !boxes[node.id]) place(node.id, 1);
+      });
+      var width = (deepest + 1) * NODE_W + deepest * COL_GAP;
+      bands.push({ stage: stage, x: left, width: width });
+      ends[stage.name] = left + width;
+      bottom = Math.max(bottom, BAND_HEAD + row * rowH - ROW_GAP);
+      left += width + BAND_GAP;
+    });
+    // `ends`: where each stage's band ends, which a "next" edge leaves from.
+    return { boxes: boxes, bands: bands, ends: ends, width: Math.max(0, left - BAND_GAP), height: bottom };
+  }
+
+  // The neighbours of a node along the edges: what it leads to and what leads to it.
+  // What it started comes before the next stage, so → walks into a stage first.
+  function neighbours(graph, id) {
+    var after = [], next = [], before = [];
+    graph.edges.forEach(function (edge) {
+      if (edge.from === id) (edge.kind === "next" ? next : after).push(edge.to);
+      if (edge.to === id) before.push(edge.from);
+    });
+    return { after: after.concat(next), before: before };
+  }
+
   // What a node is, in words: its kind and label, and its status when asked for.
   function caption(node, withStatus) {
     var text = (KINDS[node.kind] || node.kind) + ": " + node.label;
     return withStatus ? text + " (" + (STAGE_STATUS[node.status] || node.status) + ")" : text;
   }
 
-  function drawDiagram(run, onOpen) {
-    var stages = run.stages || [], nodes = run.nodes || [], arrows = run.arrows || [];
+  // The facts on a node card's monospace line, such as its Spend and Context fill.
+  // Each is a short string; nothing is shown when there are none.
+  function nodeFacts(node, run) {
+    return [];
+  }
+
+  // The icon of a node's kind, drawn in a 12px square at (x, y).
+  function kindIcon(kind, x, y) {
+    if (kind === "skill") return svg("path", { "class": "icon", d: "M" + (x + 6) + " " + y + " L" + (x + 12) + " " + (y + 6) + " L" + (x + 6) + " " + (y + 12) + " L" + x + " " + (y + 6) + " Z" });
+    if (kind === "agent") return svg("circle", { "class": "icon", cx: x + 6, cy: y + 6, r: 5.5 });
+    if (kind === "stage") return svg("rect", { "class": "icon", x: x + 1, y: y + 1, width: 10, height: 10, rx: 5, "stroke-dasharray": "2 2" });
+    return svg("rect", { "class": "icon", x: x + 0.5, y: y + 0.5, width: 11, height: 11, rx: 2 });
+  }
+
+  // One node's card: a status stripe on the left, the icon of its kind, its kind and
+  // status, its name, and its facts; the working node also says what it is doing now.
+  function drawNode(node, box, run, active, doing) {
+    var x = box.x, y = box.y;
+    var shown = active ? "at work" : STAGE_STATUS[node.status] || node.status;
+    var facts = nodeFacts(node, run);
+    var said = caption(node, true) + (facts.length ? ", " + facts.join(", ") : "") +
+      (doing ? ", doing now: " + doing : "");
+    var group = svg("g", {
+      "class": "node " + node.kind + " s-" + node.status + (active ? " active" : "") +
+        (node.id === openNode ? " open" : ""),
+      "data-node": node.id, tabindex: node.id === focusNode ? 0 : -1,
+      role: "button", "aria-pressed": String(node.id === openNode), "aria-label": said
+    });
+    group.appendChild(svg("title", {}, said));
+    group.appendChild(svg("rect", { "class": "card", x: x + 0.5, y: y + 0.5, width: box.width - 1, height: box.height - 1, rx: 4 }));
+    group.appendChild(svg("rect", { "class": "stripe", x: x, y: y, width: 4, height: box.height, rx: 2 }));
+    group.appendChild(kindIcon(node.kind, x + 14, y + 9));
+    group.appendChild(svg("text", { "class": "kind", x: x + 32, y: y + 19 },
+      (KINDS[node.kind] || node.kind) + " · " + shown));
+    group.appendChild(svg("text", { "class": "label", x: x + 14, y: y + 38 }, clip(node.label, box.width - 24, 7)));
+    if (facts.length) {
+      group.appendChild(svg("text", { "class": "facts", x: x + 14, y: y + 55 }, clip(facts.join(" · "), box.width - 24, 6.7)));
+    }
+    if (doing) {
+      group.appendChild(svg("text", { "class": "doing", x: x + 14, y: y + NODE_H + 7 }, clip("▸ " + doing, box.width - 24, 6.7)));
+    }
+    return group;
+  }
+
+  // A smooth curve from one node's exit point (right) to another's entry point (left).
+  // A "next" edge joins two stages along their bands' head lines, from the end of one
+  // band to the start of the next, clear of the stages' nodes.
+  function drawEdge(edge, from, to, bandEnd) {
+    var x1 = from.x + from.width, y1 = from.y + NODE_H / 2;
+    var x2 = to.x, y2 = to.y + NODE_H / 2;
+    if (edge.kind === "next" && typeof bandEnd === "number") {
+      x1 = bandEnd + 6;
+      x2 = to.x - 6;
+      y1 = y2 = BAND_LINE;
+    }
+    var bend = Math.max(24, Math.abs(x2 - x1) / 2);
+    var group = svg("g", { "class": "link" });
+    group.appendChild(svg("path", {
+      "class": "edge " + edge.kind,
+      d: "M" + x1 + " " + y1 + " C" + (x1 + bend) + " " + y1 + " " + (x2 - bend) + " " + y2 + " " + x2 + " " + y2
+    }));
+    group.appendChild(svg("circle", { "class": "port", cx: x1, cy: y1, r: 3 }));
+    group.appendChild(svg("circle", { "class": "port", cx: x2, cy: y2, r: 3 }));
+    return group;
+  }
+
+  // The head of a stage's band: its name, status and how long it took.
+  function drawBand(band) {
+    var stage = band.stage;
+    var group = svg("g", { "class": "band s-" + stage.status });
+    group.appendChild(svg("text", { "class": "band-name", x: band.x, y: 14 }, stage.title || stage.name));
+    var status = STAGE_STATUS[stage.status] || stage.status;
+    if (typeof stage.duration_ms === "number") status += " · " + duration(Math.round(stage.duration_ms / 1000));
+    group.appendChild(svg("text", { "class": "band-status", x: band.x, y: 30 }, status));
+    group.appendChild(svg("line", { "class": "band-line", x1: band.x, y1: BAND_LINE, x2: band.x + band.width, y2: BAND_LINE }));
+    return group;
+  }
+
+  // Draw the run's graph into the canvas, keeping the camera, the open node and the
+  // keyboard's place, so a live run redrawn every few seconds does not jump.
+  function drawGraph(run) {
+    var graph = runGraph(run);
     // Only a live run has a node at work.
-    var active = run.live && run.active ? run.active : null;
+    var active = run.live && run.active && graph.byId[run.active.node] ? run.active : null;
     var doing = active && typeof active.command === "string" ? active.command : "";
     function heightOf(node) {
       return NODE_H + (active && active.node === node.id && doing ? DOING_H : 0);
     }
-    var columns = stages.map(function (stage) {
-      var own = nodes.filter(function (node) { return node.stage === stage.name; });
-      return placeStage(stage, own, arrows, heightOf);
+    var layout = layoutGraph(graph, heightOf);
+    if (!graph.byId[focusNode]) focusNode = graph.roots.length ? graph.roots[0].id : null;
+    if (openNode && !graph.byId[openNode]) closeNodePanel(false);
+    var hadFocus = canvas.contains(document.activeElement) && document.activeElement !== canvas;
+    var content = document.createDocumentFragment();
+    layout.bands.forEach(function (band) { content.appendChild(drawBand(band)); });
+    graph.edges.forEach(function (edge) {
+      content.appendChild(drawEdge(edge, layout.boxes[edge.from], layout.boxes[edge.to],
+        layout.ends[graph.byId[edge.from].stage]));
     });
-    var lefts = [], width = 0;
-    columns.forEach(function (column, index) {
-      lefts.push(width + (index ? STAGE_GAP : 0));
-      width = lefts[index] + column.width;
+    var cards = {};
+    graph.nodes.forEach(function (node) {
+      var working = !!active && active.node === node.id;
+      var card = drawNode(node, layout.boxes[node.id], run, working, working ? doing : "");
+      cards[node.id] = card;
+      content.appendChild(card);
     });
-    var height = PAD + Math.max.apply(null, [STAGE_HEAD + NODE_H + NODE_GAP].concat(
-      columns.map(function (column) { return column.height; })));
-    var drawing = svg("svg", {
-      id: "diagram", width: width, height: height, viewBox: "0 0 " + width + " " + height,
-      role: "group", "aria-label": "Flow diagram of the run"
-    });
-    var defs = svg("defs");
-    var head = svg("marker", {
-      id: "arrowhead", viewBox: "0 0 8 8", refX: 7, refY: 4,
-      markerWidth: 7, markerHeight: 7, orient: "auto"
-    });
-    head.appendChild(svg("path", { d: "M0 0 L8 4 L0 8 Z" }));
-    defs.appendChild(head);
-    drawing.appendChild(defs);
-
-    var at = {}; // node id -> where it was drawn
-    var boxes = []; // drawn last, over the arrows
-    stages.forEach(function (stage, index) {
-      var left = lefts[index];
-      var column = svg("g", { "class": "stage s-" + stage.status });
-      column.appendChild(svg("rect", {
-        "class": "stage-box", x: left + 0.5, y: 0.5, width: columns[index].width - 1, height: height - 1, rx: 4
-      }));
-      column.appendChild(svg("text", { "class": "stage-name", x: left + PAD, y: 24 }, stage.title || stage.name));
-      var status = STAGE_STATUS[stage.status] || stage.status;
-      if (typeof stage.duration_ms === "number") {
-        status += " · " + duration(Math.round(stage.duration_ms / 1000));
-      }
-      column.appendChild(svg("text", { "class": "stage-status", x: left + PAD, y: 42 }, status));
-      drawing.appendChild(column);
-
-      columns[index].boxes.forEach(function (entry) {
-        var node = entry.node;
-        var x = left + entry.x, y = entry.y;
-        var boxWidth = entry.width;
-        var boxHeight = entry.height;
-        var kind = KINDS[node.kind] || node.kind;
-        var isActive = active && active.node === node.id;
-        // A skill counts as done once it is loaded, though the work under it goes on.
-        var shown = isActive ? "at work" : STAGE_STATUS[node.status] || node.status;
-        var said = caption(node, true) + (isActive && doing ? ", doing now: " + doing : "");
-        at[node.id] = { x: x, y: y, height: boxHeight, lane: entry.lane };
-        var group = svg("g", {
-          "class": "node " + node.kind + " s-" + node.status + (isActive ? " active" : ""),
-          "data-node": node.id,
-          tabindex: 0, role: "button", "aria-pressed": "false",
-          "aria-label": said + ", show its commands"
-        });
-        group.addEventListener("click", function () { onOpen(node, group); });
-        group.addEventListener("keydown", function (event) {
-          if (event.key !== "Enter" && event.key !== " ") return;
-          event.preventDefault();
-          onOpen(node, group);
-        });
-        group.appendChild(svg("title", {}, said));
-        group.appendChild(svg("rect", {
-          x: x, y: y, width: boxWidth, height: boxHeight, rx: 4
-        }));
-        group.appendChild(svg("circle", { cx: x + 14, cy: y + NODE_H / 2, r: 4 }));
-        group.appendChild(svg("text", { "class": "kind", x: x + 26, y: y + 15 }, kind + " · " + shown));
-        group.appendChild(svg("text", { "class": "label", x: x + 26, y: y + 31 },
-          clip(node.label, boxWidth - 36, 6.6)));
-        if (isActive && doing) {
-          group.appendChild(svg("text", { "class": "doing", x: x + 26, y: y + NODE_H + 7 },
-            clip(doing, boxWidth - 36, 6.7)));
-        }
-        boxes.push(group);
-      });
-    });
-
-    // An arrow means "this triggered that": down from the caller, into the node it
-    // created. Into a node of a side-by-side row it comes from above, so the row's
-    // arrows share one line over the row instead of crossing the nodes beside it.
-    arrows.forEach(function (arrow) {
-      var from = at[arrow.from], to = at[arrow.to];
-      if (!from || !to) return;
-      var path;
-      if (to.lane) {
-        var down = from.x + 10, over = to.y - NODE_GAP / 2;
-        path = "M" + down + " " + (from.y + from.height) + " V" + over +
-          " H" + Math.max(down, to.x + 14) + " V" + (to.y - 1);
-      } else {
-        var left = Math.min(from.x + 10, to.x - 8);
-        path = "M" + left + " " + (from.y + from.height) + " V" + (to.y + NODE_H / 2) + " H" + (to.x - 1);
-      }
-      drawing.appendChild(svg("path", { "class": "arrow", "marker-end": "url(#arrowhead)", d: path }));
-    });
-    boxes.forEach(function (box) { drawing.appendChild(box); });
-    return drawing;
+    viewport.replaceChildren(content);
+    drawn = { run: run, graph: graph, layout: layout, cards: cards, active: active ? active.node : null };
+    if (hadFocus && cards[focusNode]) cards[focusNode].focus({ preventScroll: true });
+    if (openNode) renderNodePanel(graph.byId[openNode], run);
+    if (!placed) {
+      placed = true;
+      if (active) centreOn(active.node);
+      else fit();
+    } else if (following && active) {
+      centreOn(active.node);
+    }
   }
 
-  // The commands one node ran, in order: each is one line the server already wrote.
-  // Fills `title`, the only part announced to a screen reader, with the node's caption
-  // and how many commands there are, and returns what goes under it.
-  function listCommands(node, title) {
+  // ---- Pan and zoom. ----
+
+  function applyCamera() {
+    viewport.setAttribute("transform", "translate(" + camera.x + " " + camera.y + ") scale(" + camera.k + ")");
+  }
+
+  function clampZoom(k) { return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, k)); }
+
+  // Zoom by `factor` keeping the canvas point (px, py) where it is.
+  function zoomAt(factor, px, py) {
+    var k = clampZoom(camera.k * factor);
+    camera.x = px - (px - camera.x) * (k / camera.k);
+    camera.y = py - (py - camera.y) * (k / camera.k);
+    camera.k = k;
+    applyCamera();
+  }
+
+  function zoomCentre(factor) {
+    following = false;
+    zoomAt(factor, canvas.clientWidth / 2, canvas.clientHeight / 2);
+  }
+
+  // The whole graph in view, no larger than life.
+  function fit() {
+    if (!drawn) return;
+    var width = Math.max(1, drawn.layout.width), height = Math.max(1, drawn.layout.height);
+    var room = [Math.max(1, canvas.clientWidth - 2 * FIT_MARGIN), Math.max(1, canvas.clientHeight - 2 * FIT_MARGIN)];
+    camera.k = clampZoom(Math.min(1, room[0] / width, room[1] / height));
+    camera.x = (canvas.clientWidth - width * camera.k) / 2;
+    camera.y = Math.max(FIT_MARGIN, (canvas.clientHeight - height * camera.k) / 2);
+    applyCamera();
+  }
+
+  function centreOn(id) {
+    var box = drawn && drawn.layout.boxes[id];
+    if (!box) return;
+    camera.x = canvas.clientWidth / 2 - (box.x + box.width / 2) * camera.k;
+    camera.y = canvas.clientHeight / 2 - (box.y + box.height / 2) * camera.k;
+    applyCamera();
+  }
+
+  // Bring a node into view if it is outside it, as the keyboard moves to it.
+  function reveal(id) {
+    var box = drawn && drawn.layout.boxes[id];
+    if (!box) return;
+    var left = camera.x + box.x * camera.k, top = camera.y + box.y * camera.k;
+    var right = left + box.width * camera.k, bottom = top + box.height * camera.k;
+    if (left < 0 || top < 0 || right > canvas.clientWidth || bottom > canvas.clientHeight) {
+      following = false;
+      centreOn(id);
+    }
+  }
+
+  var pointers = {}; // the pointers down on the canvas, by id: where each is
+  var pan = null; // the drag under way: where it started and whether it moved
+  var moved = false; // whether the last press dragged, so its click opens nothing
+
+  function canvasPoint(event) {
+    var bounds = canvas.getBoundingClientRect();
+    return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+  }
+
+  canvas.addEventListener("pointerdown", function (event) {
+    if (event.button !== 0 || event.target.closest("#zoom")) return;
+    pointers[event.pointerId] = canvasPoint(event);
+    moved = false;
+    pan = { x: event.clientX, y: event.clientY, cx: camera.x, cy: camera.y, pinch: null };
+  });
+
+  canvas.addEventListener("pointermove", function (event) {
+    if (!pan || !pointers[event.pointerId]) return;
+    pointers[event.pointerId] = canvasPoint(event);
+    var ids = Object.keys(pointers);
+    if (ids.length >= 2) {
+      // A pinch: zoom by how far the two fingers moved apart, around their middle.
+      var a = pointers[ids[0]], b = pointers[ids[1]];
+      var gap = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pan.pinch) zoomAt(gap / pan.pinch, (a.x + b.x) / 2, (a.y + b.y) / 2);
+      pan.pinch = gap;
+      moved = true;
+      following = false;
+      return;
+    }
+    var dx = event.clientX - pan.x, dy = event.clientY - pan.y;
+    if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    // Captured only once it is a drag, so a plain click still reaches the node under it.
+    if (!moved) {
+      try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* capture is optional */ }
+    }
+    moved = true;
+    following = false;
+    canvas.classList.add("panning");
+    camera.x = pan.cx + dx;
+    camera.y = pan.cy + dy;
+    applyCamera();
+  });
+
+  function release(event) {
+    delete pointers[event.pointerId];
+    if (Object.keys(pointers).length) {
+      var rest = pointers[Object.keys(pointers)[0]];
+      var bounds = canvas.getBoundingClientRect();
+      pan = { x: rest.x + bounds.left, y: rest.y + bounds.top, cx: camera.x, cy: camera.y, pinch: null };
+      return;
+    }
+    pan = null;
+    canvas.classList.remove("panning");
+  }
+
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+
+  // The wheel zooms around the pointer; a trackpad pinch arrives as a wheel with ctrl.
+  canvas.addEventListener("wheel", function (event) {
+    event.preventDefault();
+    following = false;
+    var point = canvasPoint(event);
+    var lines = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+    zoomAt(Math.exp(-event.deltaY * lines * (event.ctrlKey ? 0.01 : 0.0015)), point.x, point.y);
+  }, { passive: false });
+
+  document.getElementById("zoom-in").addEventListener("click", function () { zoomCentre(ZOOM_STEP); });
+  document.getElementById("zoom-out").addEventListener("click", function () { zoomCentre(1 / ZOOM_STEP); });
+  document.getElementById("zoom-fit").addEventListener("click", function () {
+    following = false;
+    fit();
+  });
+
+  // ---- Nodes: open one with a click, Enter or Space; walk the edges with ← and →. ----
+
+  graphSvg.addEventListener("click", function (event) {
+    var card = event.target.closest(".node");
+    if (!card || moved) return;
+    focusOn(card.getAttribute("data-node"), false);
+    openNodePanel(card.getAttribute("data-node"));
+  });
+
+  function focusOn(id, show) {
+    if (!drawn || !drawn.cards[id]) return;
+    if (drawn.cards[focusNode]) drawn.cards[focusNode].setAttribute("tabindex", "-1");
+    focusNode = id;
+    drawn.cards[id].setAttribute("tabindex", "0");
+    drawn.cards[id].focus({ preventScroll: true });
+    if (show) reveal(id);
+  }
+
+  // The node a key leads to from `id`: → along an edge out of it (back to where ← came
+  // from, if it did), ← along an edge into it, ↑ and ↓ to the node above or below in
+  // its column.
+  function nextNode(id, key) {
+    var graph = drawn.graph, near = neighbours(graph, id);
+    if (key === "ArrowRight") {
+      if (near.after.indexOf(cameFrom[id]) >= 0) return cameFrom[id];
+      if (near.after.length) return near.after[0];
+      // A node that leads nowhere: on to the next stage, from the end of this one.
+      var stage = graph.byId[id].stage, index = -1;
+      graph.roots.forEach(function (root, at) { if (root.stage === stage || root.id === "stage:" + stage) index = at; });
+      return index >= 0 && graph.roots[index + 1] ? graph.roots[index + 1].id : null;
+    }
+    if (key === "ArrowLeft") {
+      var back = near.before[0];
+      if (back) cameFrom[back] = id;
+      return back;
+    }
+    var box = drawn.layout.boxes[id], down = key === "ArrowDown", best = null;
+    graph.nodes.forEach(function (node) {
+      var other = drawn.layout.boxes[node.id];
+      if (node.id === id || other.x !== box.x || (down ? other.y <= box.y : other.y >= box.y)) return;
+      if (!best || (down ? other.y < drawn.layout.boxes[best].y : other.y > drawn.layout.boxes[best].y)) best = node.id;
+    });
+    return best;
+  }
+
+  graphSvg.addEventListener("keydown", function (event) {
+    var card = event.target.closest && event.target.closest(".node");
+    if (!card || !drawn) return;
+    var id = card.getAttribute("data-node");
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      openNodePanel(id);
+      return;
+    }
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].indexOf(event.key) < 0) return;
+    event.preventDefault();
+    var next = nextNode(id, event.key);
+    if (next) focusOn(next, true);
+  });
+
+  // ---- The node panel: what an opened node did, beside the graph. ----
+
+  // Fill the panel for `node`: its title, and the list of what it ran.
+  function renderNodePanel(node, run) {
     var commands = Array.isArray(node.commands) ? node.commands : [];
-    title.replaceChildren(caption(node, false), element("span", "count",
+    nodePanelTitle.replaceChildren(caption(node, false), element("span", "count",
       !commands.length ? "no commands" : commands.length === 1 ? "1 command" : commands.length + " commands"));
     if (!commands.length) {
-      return element("p", "muted", "No commands were recorded for this node.");
+      nodePanelBody.replaceChildren(element("p", "muted", node.kind === "stage"
+        ? "Nothing was recorded for this stage." : "No commands were recorded for this node."));
+      return;
     }
     var list = element("ol");
     commands.forEach(function (command) {
       list.appendChild(element("li")).appendChild(element("code", "", command));
     });
-    return list;
+    nodePanelBody.replaceChildren(list);
   }
 
-  // The other attempts at the issue of the run in the panel, when it was tried more
+  function openNodePanel(id) {
+    if (!drawn || !drawn.graph.byId[id]) return;
+    if (openNode && drawn.cards[openNode]) {
+      drawn.cards[openNode].classList.remove("open");
+      drawn.cards[openNode].setAttribute("aria-pressed", "false");
+    }
+    openNode = id;
+    drawn.cards[id].classList.add("open");
+    drawn.cards[id].setAttribute("aria-pressed", "true");
+    nodePanel.hidden = false;
+    renderNodePanel(drawn.graph.byId[id], drawn.run);
+  }
+
+  // Close the panel; the keyboard goes back to the node when `refocus`.
+  function closeNodePanel(refocus) {
+    if (drawn && openNode && drawn.cards[openNode]) {
+      drawn.cards[openNode].classList.remove("open");
+      drawn.cards[openNode].setAttribute("aria-pressed", "false");
+      if (refocus) focusOn(openNode, false);
+    }
+    openNode = null;
+    nodePanel.hidden = true;
+  }
+
+  document.getElementById("node-panel-close").addEventListener("click", function () { closeNodePanel(true); });
+
+  // ---- The head of the view, the attempts, and loading the run. ----
+
+  // The other attempts at the issue of the run on screen, when it was tried more
   // than once. Drawn again only when the attempts changed, so an open list stays open.
   function renderAttempts() {
     var attempts = picking ? attemptsAt(picking.repo, picking.issue) : [];
@@ -926,9 +1225,9 @@
     });
     attemptPicker.hidden = attempts.length < 2 || !listed;
     if (attemptPicker.hidden) return;
-    var drawn = attempts.map(function (attempt) { return attempt.id; }).concat(labels).join("\n");
-    if (attemptPicker.dataset.drawn !== drawn) {
-      attemptPicker.dataset.drawn = drawn;
+    var listedNow = attempts.map(function (attempt) { return attempt.id; }).concat(labels).join("\n");
+    if (attemptPicker.dataset.drawn !== listedNow) {
+      attemptPicker.dataset.drawn = listedNow;
       attemptPicker.replaceChildren();
       attempts.forEach(function (attempt, index) {
         attemptPicker.appendChild(element("option", "", labels[index])).value = attempt.id;
@@ -942,21 +1241,13 @@
     if (picking) openRun(attemptPicker.value, picking.name, "", picking);
   });
 
-  function showRun(run, name) {
-    shownRun = { run: run, name: name };
-    picking = { repo: run.repo, issue: run.issue, id: run.id, name: name };
-    renderAttempts();
-    runTitle.textContent = name || run.repo + " #" + run.issue;
+  // The head's facts about the run: how it ended, how long it took, when it started.
+  function renderRunMeta(run) {
     var outcome = OUTCOMES[run.outcome] || OUTCOMES.unknown;
     var badge = element("span", "outcome");
     badge.appendChild(element("span", "dot " + outcome[0]));
     badge.appendChild(element("span", "", outcome[1]));
-    // The log ends with the sessions: the pull request's checks and merge are not in it.
-    badge.title = "As far as the run's log shows; what happened to the pull request afterwards is not in the log.";
     runMeta.replaceChildren(badge);
-    if (run.outcome === "done") {
-      runMeta.appendChild(element("span", "", "sessions only, not the pull request's checks or merge"));
-    }
     if (typeof run.duration_seconds === "number") {
       runMeta.appendChild(element("span", "", "took " + duration(run.duration_seconds)));
     } else if (run.live && run.started_at) {
@@ -966,50 +1257,28 @@
     if (!isNaN(started)) {
       runMeta.appendChild(element("span", "", "started " + started.toLocaleString()));
     }
-    var commands = element("section");
-    commands.id = "node-commands";
-    var title = element("h3");
-    title.setAttribute("aria-live", "polite");
-    commands.append(title, element("p", "muted", "Open a node to see the commands it ran."));
-    var opened = null;
-    function open(node, box) {
-      if (opened) {
-        opened.classList.remove("open");
-        opened.setAttribute("aria-pressed", "false");
-      }
-      opened = box;
-      openNode = node.id;
-      box.classList.add("open");
-      box.setAttribute("aria-pressed", "true");
-      title.nextSibling.replaceWith(listCommands(node, title));
-    }
-    var diagram = drawDiagram(run, function (node, box) {
-      open(node, box);
-      commands.scrollIntoView({ block: "nearest" });
-    });
-    // A live run is drawn again as it grows: the reader stays where they were, with
-    // the same node open and the same node under the keyboard.
-    var scrolled = [runBody.scrollLeft, runBody.scrollTop];
-    var focused = runBody.contains(document.activeElement)
-      ? document.activeElement.getAttribute("data-node") : null;
-    runBody.replaceChildren(diagram, commands);
-    (run.nodes || []).forEach(function (node) {
-      if (node.id !== openNode && node.id !== focused) return;
-      Array.prototype.forEach.call(diagram.querySelectorAll(".node"), function (box) {
-        if (box.getAttribute("data-node") !== node.id) return;
-        if (node.id === openNode) open(node, box);
-        if (node.id === focused) box.focus({ preventScroll: true });
-      });
-    });
-    runBody.scrollLeft = scrolled[0];
-    runBody.scrollTop = scrolled[1];
+  }
+
+  function showRun(run, name) {
+    shownRun = { run: run, name: name };
+    picking = { repo: run.repo, issue: run.issue, id: run.id, name: name };
+    renderAttempts();
+    runTitle.textContent = name || run.repo + " #" + run.issue;
+    renderRunMeta(run);
+    runMessage.hidden = true;
+    drawGraph(run);
     tick();
   }
 
+  // A message in place of the graph: loading, not found, or no run at all.
   function say(text) {
     shownRun = null;
+    drawn = null;
     runMeta.replaceChildren();
-    runBody.replaceChildren(element("p", "muted", text));
+    viewport.replaceChildren();
+    closeNodePanel(false);
+    runMessage.textContent = text;
+    runMessage.hidden = false;
   }
 
   function setRunHash(runId) {
@@ -1017,11 +1286,11 @@
     try {
       history.replaceState(null, "", address);
     } catch (error) {
-      // the address just does not follow the panel
+      // the address just does not follow the view
     }
   }
 
-  // Open the panel on a run. A card with no run opens it too, and says so.
+  // Open the run view on a run. A card with no run opens it too, and says so.
   // `sameIssue` is given when the run was chosen among an issue's attempts.
   function openRun(runId, name, withoutRun, sameIssue) {
     var request = ++asked;
@@ -1030,8 +1299,19 @@
     clearTimeout(runTimer);
     runText = "";
     openNode = null;
+    focusNode = null;
+    cameFrom = {};
+    following = true;
+    placed = false;
+    if (runView.hidden) {
+      boardScroll = window.scrollY;
+      returnFocus = document.activeElement;
+      runView.hidden = false;
+      document.body.classList.add("run-open");
+      canvas.setAttribute("tabindex", "-1");
+      canvas.focus({ preventScroll: true });
+    }
     runTitle.textContent = name || "Run";
-    if (!panel.open) panel.showModal();
     if (!runId) {
       setRunHash("");
       say(withoutRun);
@@ -1042,8 +1322,35 @@
     loadRun(runId, name, request);
   }
 
+  // Back to the board, scrolled where it was left.
+  function closeRun() {
+    if (runView.hidden) return;
+    asked += 1;
+    clearTimeout(runTimer);
+    setRunHash("");
+    closeNodePanel(false);
+    shownRun = null;
+    drawn = null;
+    runView.hidden = true;
+    document.body.classList.remove("run-open");
+    window.scrollTo(0, boardScroll);
+    if (returnFocus && document.contains(returnFocus)) returnFocus.focus({ preventScroll: true });
+    returnFocus = null;
+  }
+
+  document.getElementById("run-back").addEventListener("click", closeRun);
+
+  // Esc backs out one step: the node panel first, then the run view.
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape" || runView.hidden || event.defaultPrevented) return;
+    if (event.target === attemptPicker) return;
+    event.preventDefault();
+    if (openNode) closeNodePanel(true);
+    else closeRun();
+  });
+
   // Ask for the run and draw it; while it is live, ask again every RUN_POLL_MS.
-  // A run that has ended is asked for once: its diagram no longer changes.
+  // A run that has ended is asked for once: its graph no longer changes.
   function loadRun(runId, name, request) {
     function again() {
       runTimer = setTimeout(function () { loadRun(runId, name, request); }, RUN_POLL_MS);
@@ -1075,31 +1382,27 @@
       );
   }
 
-  document.getElementById("run-close").addEventListener("click", function () { panel.close(); });
-  panel.addEventListener("click", function (event) {
-    if (event.target === panel) panel.close(); // a click on the backdrop
-  });
-  panel.addEventListener("close", function () {
-    asked += 1;
-    clearTimeout(runTimer);
-    setRunHash("");
-  });
-
-  // An address that names a run opens it, with or without a card for it.
+  // An address that names a run opens it, with or without a card for it; one that
+  // no longer does goes back to the board.
   function openFromAddress() {
-    if (location.hash.indexOf(RUN_HASH) !== 0) return;
+    if (location.hash.indexOf(RUN_HASH) !== 0) {
+      closeRun();
+      return;
+    }
     var runId;
     try {
       runId = decodeURI(location.hash.slice(RUN_HASH.length));
     } catch (error) {
       return;
     }
-    if (runId) openRun(runId, "");
+    if (runId && !(shownRun && shownRun.run.id === runId)) openRun(runId, "");
   }
 
   window.addEventListener("hashchange", openFromAddress);
+  window.addEventListener("resize", function () {
+    if (drawn && following && drawn.active) centreOn(drawn.active);
+  });
   openFromAddress();
-
   project.addEventListener("change", function () {
     chosen = project.value;
     saveProject(chosen);
@@ -1116,7 +1419,7 @@
   // A run opened before the board knew it was being worked was drawn as ended and is
   // not being asked for again. Once the board shows it in Working, follow it.
   function followIfStarted() {
-    if (!shownRun || shownRun.run.live || !panel.open) return;
+    if (!shownRun || shownRun.run.live || runView.hidden) return;
     var working = ((board && board.columns) || {}).working || [];
     if (!working.some(function (card) { return card.run_id === shownRun.run.id; })) return;
     clearTimeout(runTimer);

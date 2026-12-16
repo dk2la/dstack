@@ -85,7 +85,7 @@ def test_a_run_is_returned_by_its_id_with_its_diagram(page: Page):
         "mattpocock-skills:tdd",
         "mattpocock-skills:code-review",
     ]
-    assert {"from": "implement", "to": "implement-1"} in run["arrows"]
+    assert {"from": "implement", "to": "implement-1"} in run["edges"]
 
 
 def test_a_run_lists_the_commands_of_each_node_in_order(page: Page):
@@ -108,7 +108,7 @@ def test_a_sub_agent_the_log_records_nothing_inside_has_no_commands(page: Page):
 
     agents = [node for node in run["nodes"] if node["kind"] == "agent"]
     assert [node["commands"] for node in agents] == [[], []]
-    assert [arrow["from"] for arrow in run["arrows"]] == ["implement", "implement"]
+    assert [edge["from"] for edge in run["edges"]] == ["implement", "implement"]
 
 
 def test_a_runs_repo_issue_and_start_time_come_from_its_log_file(page: Page):
@@ -148,7 +148,7 @@ def test_an_empty_log_gives_a_diagram_with_no_work_in_it(page: Page):
 
     assert run["outcome"] == "unknown"
     assert [node["kind"] for node in run["nodes"]] == ["session", "session", "session"]
-    assert run["arrows"] == []
+    assert run["edges"] == []
 
 
 def test_an_unknown_run_is_not_found(page: Page):
@@ -302,8 +302,8 @@ def test_a_log_that_grows_between_two_requests_returns_the_longer_diagram(page: 
     page.board.refresh()
     whole = page.log(DEMO, 8, "20261212-110000", "implement-review-fix")
     grown, at_once = page.run(run_id), page.run(whole)
-    assert [grown[key] for key in ("outcome", "stages", "nodes", "arrows")] == [
-        at_once[key] for key in ("outcome", "stages", "nodes", "arrows")
+    assert [grown[key] for key in ("outcome", "stages", "nodes", "edges")] == [
+        at_once[key] for key in ("outcome", "stages", "nodes", "edges")
     ]
 
 

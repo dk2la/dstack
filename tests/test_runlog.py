@@ -114,8 +114,8 @@ def nodes(diagram: dict[str, Any]) -> list[tuple[str, str, str, str]]:
     return [(n["id"], n["kind"], n["label"], n["status"]) for n in diagram["nodes"]]
 
 
-def arrows(diagram: dict[str, Any]) -> list[tuple[str, str]]:
-    return [(arrow["from"], arrow["to"]) for arrow in diagram["arrows"]]
+def edges(diagram: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(edge["from"], edge["to"]) for edge in diagram["edges"]]
 
 
 def commands(diagram: dict[str, Any]) -> dict[str, list[str]]:
@@ -341,7 +341,7 @@ CASES: list[tuple[str, bool, dict[str, str], list[Any], list[Any], str]] = [
 
 
 @pytest.mark.parametrize(
-    "name, live, expected_stages, expected_nodes, expected_arrows, outcome",
+    "name, live, expected_stages, expected_nodes, expected_edges, outcome",
     CASES,
     ids=[f"{name}-{'live' if live else 'ended'}" for name, live, *_ in CASES],
 )
@@ -350,14 +350,14 @@ def test_a_recorded_log_gives_its_diagram(
     live: bool,
     expected_stages: dict[str, str],
     expected_nodes: list[tuple[str, str, str, str]],
-    expected_arrows: list[tuple[str, str]],
+    expected_edges: list[tuple[str, str]],
     outcome: str,
 ):
     diagram = parse_log(recorded(name), live=live)
 
     assert stages(diagram) == expected_stages
     assert nodes(diagram) == expected_nodes
-    assert arrows(diagram) == expected_arrows
+    assert edges(diagram) == expected_edges
     assert diagram["outcome"] == outcome
 
 
@@ -996,7 +996,7 @@ def test_a_real_run_gives_its_diagram():
     assert diagram["outcome"] == "done"
     assert stages(diagram) == {"implement": "done", "review": "done", "fix": "done"}
     assert nodes(diagram) == REAL_RUN_NODES
-    assert arrows(diagram) == [
+    assert edges(diagram) == [
         ("implement", "implement-1"),
         ("implement-1", "implement-2"),
         ("implement-2", "implement-3"),
