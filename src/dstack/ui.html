@@ -700,6 +700,7 @@
     // The whole card opens its run; the button is the same thing for the keyboard.
     var open = element("button", "open-run", "Open run");
     open.type = "button";
+    open.dataset.returnKey = "card " + card.repo + " " + card.kind + " " + card.number;
     item.appendChild(open);
     item.addEventListener("click", function (event) {
       if (event.target.closest("a")) return;
@@ -804,6 +805,7 @@
         when += " · attempt " + (attempts.length - attempts.indexOf(run)) + " of " + attempts.length;
       }
       row.appendChild(element("span", "when", when));
+      row.dataset.returnKey = "run " + run.id;
       row.addEventListener("click", function () { openRun(run.id, runName(run, known)); });
       historyView.appendChild(element("li")).appendChild(row);
     });
@@ -878,6 +880,8 @@
   var placed = false; // whether the camera has been placed for the run on screen
   var boardScroll = 0; // where the board was scrolled when a run was opened
   var returnFocus = null; // what had the focus when a run was opened
+  // The same control once the board has been drawn again, as `[data-return-key]` finds it.
+  var returnKey = null;
 
   function cardName(card) {
     var kind = card.kind === "pull_request" ? " PR #" : " #";
@@ -1683,6 +1687,7 @@
     if (runView.hidden) {
       boardScroll = window.scrollY;
       returnFocus = document.activeElement;
+      returnKey = returnFocus && returnFocus.dataset ? returnFocus.dataset.returnKey || null : null;
       runView.hidden = false;
       document.body.classList.add("run-open");
       canvas.setAttribute("tabindex", "-1");
@@ -1711,8 +1716,17 @@
     runView.hidden = true;
     document.body.classList.remove("run-open");
     window.scrollTo(0, boardScroll);
+    // The board is drawn anew on every refresh, so the control that opened the run may
+    // have been replaced by its twin.
+    if (returnFocus && !document.contains(returnFocus) && returnKey) {
+      returnFocus = Array.prototype.find.call(
+        document.querySelectorAll("[data-return-key]"),
+        function (candidate) { return candidate.dataset.returnKey === returnKey; }
+      ) || null;
+    }
     if (returnFocus && document.contains(returnFocus)) returnFocus.focus({ preventScroll: true });
     returnFocus = null;
+    returnKey = null;
   }
 
   document.getElementById("run-back").addEventListener("click", closeRun);
