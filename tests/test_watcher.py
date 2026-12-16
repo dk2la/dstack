@@ -11,6 +11,7 @@ from dstack.github import Issue
 from dstack.notify import Notifier, outcome_line
 from dstack.pipeline import Outcome, Pipeline
 from dstack.tasks import Task
+from dstack.usage import UNKNOWN, LimitWindow, Limits
 from dstack.watcher import AlreadyRunning, Watcher, watcher_lock
 
 from dstack.agent import AgentRun
@@ -35,7 +36,7 @@ class World:
         self.pause_file = tmp_path / "home" / "paused-until"
         self.watcher = self.build(self.pipeline.run)
 
-    def build(self, run_task, on_sleep=None, on_pass_end=None) -> Watcher:
+    def build(self, run_task, on_sleep=None, on_pass_end=None, read_limits=None) -> Watcher:
         def nap(seconds: float) -> None:
             self.naps.append(seconds)
             if on_sleep:
@@ -44,7 +45,7 @@ class World:
         return Watcher(
             self.config, self.github, self.workspace, self.agent, run_task,
             self.notifier, sleep=nap, on_pass_end=on_pass_end,
-            clock=self.clock, pause_file=self.pause_file,
+            clock=self.clock, pause_file=self.pause_file, read_limits=read_limits,
         )  # fmt: skip
 
 
@@ -282,6 +283,37 @@ def test_the_hook_runs_after_the_repos_have_been_polled(world: World):
     watcher.poll()
 
     assert seen == [("agent-failed",)]
+
+
+def test_the_limits_are_read_once_per_pass_before_the_hook(world: World):
+    reads: list[int] = []
+    seen: list[Limits] = []
+
+    def read_limits() -> Limits:
+        reads.append(len(reads))
+        return Limits((LimitWindow("5h", 33, None, "allowed"),), None, 0, "/usage")
+
+    watcher = world.build(world.pipeline.run, on_pass_end=lambda: seen.append(watcher.limits), read_limits=read_limits)
+    assert watcher.limits == UNKNOWN
+
+    watcher.poll()
+    watcher.poll()
+
+    assert reads == [0, 1]
+    assert [limits.source for limits in seen] == ["/usage", "/usage"]
+
+
+def test_a_failing_limits_reading_does_not_stop_the_pass(world: World):
+    world.github.add(DEMO, make_issue(1))
+
+    def read_limits() -> Limits:
+        raise RuntimeError("no claude")
+
+    watcher = world.build(world.pipeline.run, read_limits=read_limits)
+    watcher.run(once=True)
+
+    assert watcher.limits == UNKNOWN
+    assert world.github.labels(1) == ("agent-done",)
 
 
 def test_a_hook_that_raises_does_not_stop_the_watcher(world: World):

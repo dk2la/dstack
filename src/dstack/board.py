@@ -22,9 +22,11 @@ from dstack.github import (
     PullRequest,
     closed_issues,
 )
+from dstack.runlog import ContextFill
 from dstack.runs import Runs, current_stage
 from dstack.spec_progress import SpecProgress
 from dstack.tasks import Task, queued_tasks
+from dstack.usage import UNKNOWN, Limits
 from dstack.watcher import oldest_first, queue_note, resolver
 from dstack.workspace import branch_issue, branch_name
 
@@ -40,8 +42,17 @@ class Group(IntEnum):
 
 
 Card = dict[str, Any]
-_Run = tuple[str, str | None, str]  # a run's id, the stage it has got to, when it started
 _Placed = tuple[tuple[Any, ...], Card]  # a card and where it sorts in its column
+
+
+@dataclass(frozen=True)
+class _Run:
+    """A card's run, as far as the card shows it."""
+
+    id: str
+    stage: str | None  # the stage it has got to
+    started_at: str
+    context: ContextFill | None  # its main session's Context fill, read for a live run only
 
 
 @dataclass(frozen=True)
@@ -60,18 +71,21 @@ class Board:
     """Holds the latest snapshot of the board.
 
     `refresh()` runs on the watcher's thread and is the only place GitHub is asked
-    anything. `snapshot()` is what the page's server reads: it returns a finished
-    snapshot that is never changed afterwards, so reading one takes no lock and can
-    never hold up a pass.
+    anything. `snapshot()` returns a finished snapshot that is never changed afterwards,
+    so reading one takes no lock and can never hold up a pass; `current()`, what the
+    page's server serves, is that snapshot with its working cards' runs read again.
     """
 
     def __init__(
         self,
         config: Config,
         github: GitHubReader,
+        limits: Callable[[], Limits],
         runs_dir: Path | None = None,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
+        """`limits` gives the Claude account's Limit windows as the watcher last read them;
+        reading them never fails."""
         self._config = config
         self._github = github
         # Where the run logs are; without it no card has a run.
@@ -84,11 +98,29 @@ class Board:
         self._errors: dict[str, str] = {}  # the repos that could not be refreshed, and why
         self._repo_refreshed_at: dict[str, str] = {}
         self._refreshed_at: str | None = None
+        self._read_limits = limits
+        self._limits = UNKNOWN  # as of the last refresh
         self._snapshot = self._build()
 
     def snapshot(self) -> dict[str, Any]:
         """The board as of the last refresh. Treat it as read-only."""
         return self._snapshot
+
+    def current(self) -> dict[str, Any]:
+        """The board as of the last refresh, with each working card's stage and Context
+        fill read again from its run's log: GitHub is asked once a pass, but a run moves
+        on in seconds. The snapshot itself is left as it was."""
+        board = self._snapshot
+        working = board.get("columns", {}).get("working", [])
+        if self._runs is None or not any(card["run_id"] for card in working):
+            return board
+        cards = []
+        for card in working:
+            run = self._runs.read(card["run_id"], live=True) if card["run_id"] else None
+            if run is not None:
+                card = {**card, "stage": current_stage(run), "context": run["context"]}
+            cards.append(card)
+        return {**board, "columns": {**board["columns"], "working": cards}}
 
     def refresh(self) -> None:
         """Ask GitHub for every repo's cards. A repo that fails keeps the ones it had.
@@ -98,6 +130,7 @@ class Board:
         once the snapshot is in place, for the watcher's hook to report.
         """
         bug: Exception | None = None
+        self._limits = self._read_limits()
         for repo in self._repos:
             try:
                 cards = self._repo_cards(repo)
@@ -140,10 +173,13 @@ class Board:
         runs = self._runs.latest(repo) if self._runs else {}
 
         def run_of(issue: Issue, live: bool = False) -> _Run | None:
-            """The issue's latest run: its id, the stage it has got to, when it started."""
+            """The issue's latest run: its id, the stage it has got to, when it started, and
+            (only for a live run, a working card's) its main session's Context fill."""
             run_id = runs.get(issue.number)
             run = self._runs.read(run_id, live=live) if self._runs and run_id else None
-            return (run["id"], current_stage(run), run["started_at"]) if run else None
+            if run is None:
+                return None
+            return _Run(run["id"], current_stage(run), run["started_at"], run["context"] if live else None)
 
         def spec_of(task: Task) -> _Spec | None:
             """A spec's ticket count, and how many its latest run has merged so far."""
@@ -220,6 +256,7 @@ class Board:
             ],
             "refreshed_at": self._refreshed_at,
             "columns": columns,
+            "limits": self._limits.as_json(),
         }
 
 
@@ -267,7 +304,6 @@ def _face(
     spec: _Spec | None = None,
 ) -> Card:
     """What every card carries, whichever kind it is, so the page reads them all alike."""
-    run_id, stage, started_at = run or (None, None, None)
     return {
         "repo": repo,
         "kind": kind,
@@ -279,9 +315,12 @@ def _face(
         "note": note,
         "created_at": of.created_at,
         # The card's run, when it has one. The page works out the elapsed time itself.
-        "run_id": run_id,
-        "stage": stage,
-        "started_at": started_at,
+        "run_id": run.id if run else None,
+        "stage": run.stage if run else None,
+        "started_at": run.started_at if run else None,
+        # A working card's run: how full its main session's context is, as the run read
+        # gives it ({tokens, context_window, fill}), or None. Read again on every refresh.
+        "context": run.context if run else None,
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.
         "tickets": spec.tickets if spec else None,

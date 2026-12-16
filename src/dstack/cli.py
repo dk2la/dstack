@@ -24,6 +24,7 @@ from dstack.pause import format_reset, read_pause
 from dstack.pipeline import Pipeline
 from dstack.tasks import queued_tasks
 from dstack.ui import DEFAULT_PORT, BoardSource, PortUnavailable, UiServer
+from dstack.usage import Limits, UsageReader, status_line
 from dstack.watcher import (
     AlreadyRunning,
     Reporter,
@@ -117,14 +118,16 @@ def status_report(
     *,
     pause_file: Path | None = None,
     clock: Callable[[], float] = time.time,
+    limits: Limits | None = None,
 ) -> str:
     """Each repo's queue, running task and recent results.
 
-    Opens with the watcher's pause, if `pause_file` records one that has not ended.
+    Opens with the Claude `limits` line when they are given, then the watcher's pause,
+    if `pause_file` records one that has not ended.
     """
+    lines: list[str] = [status_line(limits, clock()), ""] if limits is not None else []
     if not config.repos:
-        return "No repos registered. Add one with: dstack add owner/repo"
-    lines: list[str] = []
+        return "\n".join([*lines, "No repos registered. Add one with: dstack add owner/repo"])
     paused_until = read_pause(pause_file) if pause_file is not None else None
     if paused_until is not None and clock() < paused_until:
         lines += [
@@ -244,10 +247,14 @@ def watch_command(once: bool, ui_port: int | None = None) -> int:
     runs_dir = cfg.runs_dir()
     pipeline = Pipeline(config, github, workspace, agent, runs_dir)
     # Only the page needs the board: without --ui nothing refreshes it and GitHub is not asked.
-    board = Board(config, github, runs_dir) if ui_port is not None else None
+    # The board shows the Limit windows the watcher read on the pass that refreshes it.
+    board = (
+        Board(config, github, lambda: watcher.limits, runs_dir) if ui_port is not None else None
+    )
     watcher = Watcher(
         config, github, workspace, agent, pipeline.run, notifier,
         on_pass_end=board.refresh if board else None, pause_file=home / PAUSE_FILE,
+        read_limits=UsageReader(runs_dir).read,
     )  # fmt: skip
 
     def interrupt(*_: object) -> None:
@@ -328,7 +335,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             config = cfg.load_config(cfg.config_path())
             pause_file = cfg.state_dir() / PAUSE_FILE
-            print(status_report(config, GitHub(), pause_file=pause_file))
+            limits = UsageReader(cfg.runs_dir()).read()
+            print(status_report(config, GitHub(), pause_file=pause_file, limits=limits))
             code = 0
     except ConfigError as error:
         print(f"error: {error}", file=sys.stderr)

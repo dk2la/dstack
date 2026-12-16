@@ -1,11 +1,13 @@
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from dstack.agent import AgentRun
 from dstack.config import Config
 from dstack.pipeline import Pipeline, release_body
+from dstack.runlog import parse_log
 from dstack.tasks import Task
 
 from .fakes import (
@@ -39,6 +41,19 @@ class World:
 
     def run(self):
         return self.pipeline.run(REPO, Task(self.issue))
+
+    def diagram(self, *, live: bool = False) -> dict[str, Any]:
+        """The run's log, read the way the page reads it."""
+        folder = self.runs / REPO.replace("/", "--")
+        logs = list(folder.iterdir()) if folder.exists() else []
+        assert len(logs) <= 1
+        return parse_log(logs[0].read_bytes() if logs else b"", live=live)
+
+    def after_agent(self, *, live: bool = False) -> dict[str, tuple[str, str | None]]:
+        """What the run's log says happened after the sessions, stage by stage: each
+        stage's status and the pull request it names."""
+        diagram = self.diagram(live=live)
+        return {stage["title"]: (stage["status"], stage["url"]) for stage in diagram["stages"][3:]}
 
 
 @pytest.fixture
@@ -984,3 +999,82 @@ def test_a_rerun_after_a_crashed_spec_session_asks_the_session_to_check_the_bran
     assert f"`{SPEC_BRANCH}` already exists" in prompt
     assert "check its history" in prompt
     assert "Tickets already merged into it" not in prompt
+
+
+# -- the run's log tells the whole path ---------------------------------------
+
+
+def test_the_log_of_a_merged_run_tells_its_pr_ci_merge_and_release(world: World):
+    world.github.ci = "green"
+
+    world.run()
+
+    pr, release = world.github.pr(BRANCH), world.github.pr("develop")
+    assert world.after_agent() == {
+        "push + PR": ("done", pr.url),
+        "CI": ("done", pr.url),
+        "merge": ("done", pr.url),
+        "release PR": ("done", release.url),
+    }
+
+
+def test_the_log_of_a_run_without_ci_tells_ci_was_skipped(world: World):
+    world.github.ci = "none"
+
+    world.run()
+
+    assert world.after_agent()["CI"][0] == "skipped"
+    assert world.after_agent()["merge"][0] == "done"
+
+
+@pytest.mark.parametrize("ci", ["red", "timeout"])
+def test_the_log_of_a_run_whose_ci_failed_tells_it_and_that_nothing_was_merged(world: World, ci):
+    world.github.ci = ci
+
+    world.run()
+
+    statuses = {title: status for title, (status, _) in world.after_agent().items()}
+    assert statuses == {"push + PR": "done", "CI": "failed", "merge": "skipped", "release PR": "skipped"}
+
+
+def test_the_log_of_a_run_whose_merge_went_wrong_tells_the_merge_failed(world: World):
+    world.github.fail_on = {"merge_pr"}
+
+    world.run()
+
+    assert world.after_agent()["merge"][0] == "failed"
+
+
+def test_the_log_of_a_run_whose_release_pr_could_not_be_updated_tells_it(world: World):
+    original = world.github.find_pr
+
+    def no_release(repo, head, base):
+        if head == "develop":
+            raise RuntimeError("GitHub is down")
+        return original(repo, head, base)
+
+    world.github.find_pr = no_release  # type: ignore[method-assign]
+
+    outcome = world.run()
+
+    assert world.after_agent()["merge"][0] == "done"
+    assert world.after_agent()["release PR"][0] == "failed"
+    # The work was merged, so the run is done, as the pipeline says, with a failed stage.
+    assert outcome.status == "done"
+    assert world.diagram()["outcome"] == "done"
+
+
+def test_the_log_of_a_run_that_committed_nothing_tells_no_pr_was_opened(world: World):
+    world.workspace.commits = 0
+
+    world.run()
+
+    assert {status for status, _ in world.after_agent().values()} == {"skipped"}
+
+
+def test_the_log_of_a_run_whose_push_failed_tells_the_push_failed(world: World):
+    world.workspace.fail_push = True
+
+    world.run()
+
+    assert world.after_agent()["push + PR"] == ("failed", None)
