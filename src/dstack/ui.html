@@ -189,6 +189,8 @@
   .card .progress { margin-top: 3px; font-size: 13px; color: var(--status-working); }
   .card .progress .stage { font-weight: 500; }
   .card .progress .stage + .elapsed::before { content: " · "; }
+  .card .progress .ctx { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .card .progress > * + .ctx::before { content: " · "; }
   .elapsed { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
   .card { cursor: pointer; }
   .card:hover { background: var(--surface); }
@@ -680,10 +682,18 @@
         : card.tickets + (card.tickets === 1 ? " ticket" : " tickets")));
     }
     // A card being worked says how far its run has got and for how long it has run.
-    if (column === "working" && (card.stage || card.started_at)) {
+    // And how full its main session's context is, refreshed with the board.
+    var context = column === "working" && card.context && typeof card.context.fill === "number"
+      ? card.context : null;
+    if (column === "working" && (card.stage || card.started_at || context)) {
       var progress = item.appendChild(element("div", "progress"));
       if (card.stage) progress.appendChild(element("span", "stage", card.stage));
       if (card.started_at) progress.appendChild(elapsed(card.started_at));
+      if (context) {
+        progress.appendChild(element("span", "ctx", "ctx " + percent(context.fill))).title =
+          "Context fill of the main session: " + context.tokens.toLocaleString() +
+          " of " + context.window.toLocaleString() + " tokens";
+      }
     }
     // A pull request's card already links to it; an issue's card adds the link.
     if (!isPr && isWebLink(card.pr_url)) item.appendChild(link("pr", "pull request", card.pr_url));

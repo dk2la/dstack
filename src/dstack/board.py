@@ -150,13 +150,14 @@ class Board:
         runs = self._runs.latest(repo) if self._runs else {}
 
         def run_of(issue: Issue, live: bool = False) -> _Run | None:
-            """The issue's latest run: its id, the stage it has got to, when it started,
-            and its main session's Context fill."""
+            """The issue's latest run: its id, the stage it has got to, when it started, and
+            (only for a live run, a working card's) its main session's Context fill."""
             run_id = runs.get(issue.number)
             run = self._runs.read(run_id, live=live) if self._runs and run_id else None
             if run is None:
                 return None
-            return run["id"], current_stage(run), run["started_at"], run.get("context")
+            return (run["id"], current_stage(run), run["started_at"],
+                    run["context"] if live else None)  # fmt: skip
 
         def spec_of(task: Task) -> _Spec | None:
             """A spec's ticket count, and how many its latest run has merged so far."""
@@ -327,7 +328,8 @@ def _face(
         "run_id": run_id,
         "stage": stage,
         "started_at": started_at,
-        # How full the run's main session's context is: {tokens, window, fill}, or None.
+        # A working card's run: how full its main session's context is, as the run read
+        # gives it ({tokens, window, fill}), or None. Read again on every refresh.
         "context": context,
         # A spec's card: how many tickets it has, and how many its run has merged so far
         # (None when no run of it has a log). A single issue's card has neither.
